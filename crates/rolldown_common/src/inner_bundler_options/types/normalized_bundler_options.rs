@@ -33,10 +33,10 @@ use super::{
 };
 use crate::inner_bundler_options::types::optimization::NormalizedOptimizationConfig;
 use crate::{
-  DeferSyncScanDataOption, EmittedAsset, EsModuleFlag, FilenameTemplate, GlobalsOutputOption,
+  CreateJsModuleOptions, EmittedAsset, EsModuleFlag, FilenameTemplate, GlobalsOutputOption,
   HashCharacters, InjectImport, InputItem, InvalidateJsSideCache, LogLevel,
-  MakeAbsoluteExternalsRelative, ModuleType, OnLog, PluginTimingsOption, RollupPreRenderedAsset,
-  StrictMode, TransformOptions,
+  MakeAbsoluteExternalsRelative, ModuleType, OnLog, PluginTimingsOption, ResetJsModuleOptions,
+  RollupPreRenderedAsset, StrictMode, TransformOptions,
 };
 
 #[expect(clippy::struct_excessive_bools)] // Using raw booleans is more clear in this case
@@ -105,12 +105,13 @@ pub struct NormalizedBundlerOptions {
   pub comments: CommentsOptions,
   pub drop_labels: FxHashSet<String>,
   pub polyfill_require: bool,
-  pub defer_sync_scan_data: Option<DeferSyncScanDataOption>,
   /// Pulled at close so the measurement includes `closeBundle`.
   pub plugin_timings: Option<PluginTimingsOption>,
   pub transform_options: Box<TransformOptions>,
   pub make_absolute_externals_relative: MakeAbsoluteExternalsRelative,
   pub invalidate_js_side_cache: Option<InvalidateJsSideCache>,
+  pub reset_js_module_options: Option<ResetJsModuleOptions>,
+  pub create_js_module_options: Option<CreateJsModuleOptions>,
   pub log_level: Option<LogLevel>,
   pub on_log: Option<OnLog>,
   pub preserve_modules: bool,
@@ -129,7 +130,7 @@ pub struct NormalizedBundlerOptions {
   pub id: String,
   pub persistent_cache: bool,
   /// `None` unless `lazyImports` is enabled.
-  /// See internal-docs/rollipop-lazy-imports/design.md
+  /// Deprecated in favor of `import defer`; see internal-docs/rollipop-lazy-imports/design.md
   pub lazy_imports: Option<super::lazy_imports_option::NormalizedLazyImportsOptions>,
 }
 
@@ -194,11 +195,12 @@ impl Default for NormalizedBundlerOptions {
       comments: CommentsOptions::default(),
       drop_labels: Default::default(),
       polyfill_require: Default::default(),
-      defer_sync_scan_data: Default::default(),
       plugin_timings: Default::default(),
       transform_options: Default::default(),
       make_absolute_externals_relative: Default::default(),
       invalidate_js_side_cache: Default::default(),
+      reset_js_module_options: Default::default(),
+      create_js_module_options: Default::default(),
       log_level: Default::default(),
       on_log: Default::default(),
       preserve_modules: false,
@@ -240,12 +242,6 @@ impl NormalizedBundlerOptions {
     self.strict_execution_order
   }
 
-  /// Strict execution order with on-demand wrapping — the selective mode that derives its wrapping
-  /// plan from the execution-order analysis instead of deferring every eligible module.
-  pub fn is_strict_on_demand_wrapping_enabled(&self) -> bool {
-    self.strict_execution_order && self.experimental.is_on_demand_wrapping_enabled()
-  }
-
   pub fn has_manual_code_splitting_groups(&self) -> bool {
     self
       .manual_code_splitting
@@ -261,16 +257,6 @@ impl NormalizedBundlerOptions {
       return self.polyfill_require;
     }
     true
-  }
-
-  pub async fn asset_filename_template(
-    &self,
-    rollup_pre_rendered_asset: &RollupPreRenderedAsset,
-  ) -> anyhow::Result<FilenameTemplate> {
-    Ok(FilenameTemplate::new(
-      self.asset_filenames.call(rollup_pre_rendered_asset).await?,
-      "output.assetFileNames",
-    ))
   }
 
   pub async fn asset_filename_with_file(

@@ -11,23 +11,24 @@ use crate::{
   chunk_graph::ChunkGraph,
   module_finalizers::rollipop::{RollipopAstFinalizer, RollipopAstFinalizerContext},
   rollipop::export_reads::{ExportReadsMap, PinnedReExportsMap, compute_export_reads},
-  type_alias::IndexEcmaAst,
+  type_alias::{IndexEcmaAst, IndexModuleRenderOutput},
+  utils::render_ecma_module::render_normal_module,
 };
 
 use super::GenerateStage;
 
 impl GenerateStage<'_> {
+  /// Finalizes and prints the modules of Rollipop output. Like `finalize_modules`, each AST is
+  /// freed as soon as it is printed.
   #[tracing::instrument(level = "debug", skip_all)]
   pub(super) fn finalize_rollipop_modules(
     &self,
     chunk_graph: &ChunkGraph,
-    ast_table: &mut IndexEcmaAst,
-  ) {
-    if !matches!(self.options.format, OutputFormat::Rollipop) {
-      return;
-    }
+    mut ast_table: IndexEcmaAst,
+  ) -> IndexModuleRenderOutput {
+    debug_assert!(matches!(self.options.format, OutputFormat::Rollipop));
 
-    debug_span!("finalize_rollipop_modules").in_scope(|| {
+    let printed = debug_span!("finalize_rollipop_modules").in_scope(|| {
       let link_output = &*self.link_output;
       let options = self.options;
       // Modules matched by `lazyImports.exclude` are always imported eagerly.
@@ -67,12 +68,13 @@ impl GenerateStage<'_> {
             m.idx == link_output.runtime.id() || link_output.metas[m.idx].is_included
           })
         })
-        .for_each(|(idx, ast)| {
-          let Some(ast) = ast.as_mut() else { return };
+        .filter_map(|(idx, ast_slot)| {
+          chunk_graph.module_to_chunk[idx]?;
+          let mut ast = ast_slot.take()?;
           let module = link_output.module_table[idx].as_normal().unwrap();
-          let Some(_chunk_idx) = chunk_graph.module_to_chunk[idx] else { return };
           let unique_index = idx.raw() as usize;
-          ast.program.with_mut(|fields| {
+          // SAFETY: The finalizer creates replacement nodes with the program allocator.
+          unsafe { ast.program_cell_mut() }.with_mut(|fields| {
             let scoping = EcmaAst::make_semantic(fields.program).into_scoping();
             let mut finalizer = RollipopAstFinalizer::new(
               AstBuilder::new(fields.allocator),
@@ -88,7 +90,16 @@ impl GenerateStage<'_> {
             );
             traverse_mut(&mut finalizer, fields.allocator, fields.program, scoping, ());
           });
-        });
+          // Rollipop wraps every module in a factory function, so module bodies get one indent.
+          Some((idx, render_normal_module(module, options, &mut ast, 1)))
+        })
+        .collect::<Vec<_>>()
     });
+
+    let mut printed_modules: IndexModuleRenderOutput = ast_table.iter().map(|_| None).collect();
+    for (idx, render) in printed {
+      printed_modules[idx] = Some(render);
+    }
+    printed_modules
   }
 }

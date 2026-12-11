@@ -32,17 +32,28 @@ export const runNode = (scriptPath: string, args: string[], cwd: string): void =
 const capture = (cmd: string, cwd: string): string =>
   execSync(cmd, { cwd, encoding: 'utf8' }).trim();
 
-// Track main directly. The stale canary branch misses current compatibility
-// fixes, and rebasing its test patches can conflict before any tests run.
+// The Vite branch with the rolldown-side patches, and the Vite branch it is
+// rebased onto. A `vX.Y` maintenance branch sets them to `rolldown-canary-A.B`
+// and `vA.B`, where `A.B` is a Vite minor that ships rolldown X.Y. Until Vite
+// has a `vA.B` branch, `viteBranch` is used as-is. See MAINTENANCE.md.
+// MARK: - Rollipop
+// Track Vite `main` directly: the canary branch lags current compatibility fixes.
+const viteBranch = 'main';
+const viteBase = 'main';
+
+// Ensure `vite/` has a checkout at the latest `viteBranch` rebased onto the
+// latest `viteBase`, so canary-side fixes take effect right away and the
+// newest Vite changes surface incompatibilities early.
 //
-//   - Missing (fresh clone / CI): clone `main`.
-//   - Clean and on `main` or the old `rolldown-canary`: update to main
+//   - Missing (fresh clone / CI): clone `viteBranch` and rebase it.
+//   - Clean and on `viteBranch`: update to the latest upstream state
 //     (kept as-is when the fetch fails, e.g. offline).
-//   - Dirty or on another branch: taken over by the developer, used
+//   - Dirty or not on `viteBranch`: taken over by the developer, used
 //     exactly as-is so local experiments are never trampled.
 export function ensureViteCheckout(): void {
   if (!nodeFs.existsSync(nodePath.join(viteDir, 'package.json'))) {
-    run('git clone --branch main https://github.com/vitejs/vite.git vite', repoRoot);
+    run(`git clone --branch ${viteBranch} https://github.com/vitejs/vite.git vite`, repoRoot);
+    rebaseOntoViteBase();
   } else {
     updateViteCheckout();
   }
@@ -52,18 +63,28 @@ export function ensureViteCheckout(): void {
 
 function updateViteCheckout(): void {
   const dirty = capture('git status --porcelain', viteDir) !== '';
-  const branch = capture('git rev-parse --abbrev-ref HEAD', viteDir);
-  if (dirty || (branch !== 'main' && branch !== 'rolldown-canary')) {
+  if (dirty || capture('git rev-parse --abbrev-ref HEAD', viteDir) !== viteBranch) {
     console.log(
-      `[setup-vite] vite/ ${dirty ? 'has local changes' : 'is on a developer branch'}, using it as-is`,
+      `[setup-vite] vite/ ${dirty ? 'has local changes' : `is not on ${viteBranch}`}, using it as-is`,
     );
     return;
   }
   try {
-    run('git fetch origin main', viteDir);
+    run('git fetch origin', viteDir);
   } catch {
     console.log('[setup-vite] fetch failed, using the existing checkout as-is');
     return;
   }
-  run('git checkout -B main origin/main', viteDir);
+  run(`git checkout -B ${viteBranch} origin/${viteBranch}`, viteDir);
+  rebaseOntoViteBase();
+}
+
+function rebaseOntoViteBase(): void {
+  try {
+    capture(`git rev-parse --verify --quiet refs/remotes/origin/${viteBase}`, viteDir);
+  } catch {
+    console.log(`[setup-vite] vite has no ${viteBase} branch yet, using ${viteBranch} as-is`);
+    return;
+  }
+  run(`git rebase origin/${viteBase}`, viteDir);
 }

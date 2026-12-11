@@ -6,7 +6,7 @@ use std::{
 use oxc::{semantic::NodeId, span::Span};
 use oxc_str::CompactStr;
 
-use crate::{ImportKind, ModuleIdx, ModuleType, StmtInfoIdx, SymbolRef};
+use crate::{ImportAttributes, ImportKind, ModuleIdx, StmtInfoIdx, SymbolRef};
 
 oxc_index::define_index_type! {
   pub struct ImportRecordIdx = u32;
@@ -28,8 +28,6 @@ pub struct ImportRecordStateInit {
   pub span: Span,
   /// Span of the import site that created this record.
   pub importer_span: Span,
-  /// The importee of this import record is asserted to be this specific module type.
-  pub asserted_module_type: Option<ModuleType>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -72,17 +70,27 @@ bitflags::bitflags! {
     /// Whether the import is a top level import
     const IsTopLevel = 1 << 7;
     const JsonModule = 1 << 8;
-    /// If a record is a re-export-all from an external module, and that re-export-all chain continues uninterrupted to the entry point,
-    /// we can reuse the original re-export-all declaration instead of generating complex interoperability code.
-    const EntryLevelExternal = 1 << 9;
     /// The import record is solely for re-export purposes, created by
     /// `export { .. } from '..'` or `export * as ns from '..'`
     const IsReExportOnly = 1 << 10;
+    /// A direct CommonJS star export lowered to named re-exports for a dynamic entry.
+    const CjsStarNamedExports = 1 << 11;
+    /// The record is a deferred import: `import defer * as ns from 'mod'` or `import.defer('mod')`.
+    /// The scanner sets it only when `experimental.importDefer` is on. A build that does not
+    /// support the deferral clears it before the link stage.
+    const DeferPhase = 1 << 12;
+    /// Use the cached runtime conversion for this bundled ESM require.
+    const UseCachedEsmRequire = 1 << 13;
     // MARK: - Rollipop
     /// The importer also had a side-effect-only import (`import './x'`) of this request,
     /// which tree-shaking may have merged into this record's declaration. Rollipop lazy
     /// imports keep such importees eager.
-    const HasSideEffectImport = 1 << 11;
+    const HasSideEffectImport = 1 << 14;
+    /// A deferred import (`import defer * as ns`, `import.defer()`) in Rollipop output. Rollipop
+    /// keeps the deferral in its runtime, so the scan replaces `DeferPhase` with this flag and
+    /// the link stage sees an eager import.
+    /// See internal-docs/rollipop-import-defer/implementation.md
+    const RollipopDeferPhase = 1 << 15;
 
     const TopLevelPureDynamicImport = Self::IsTopLevel.bits() | Self::PureDynamicImport.bits();
   }
@@ -98,6 +106,8 @@ pub struct ImportRecord<State: Debug + Clone> {
   /// `namespace_ref` represent the potential `import_foo` in above example. It's useless if we imported n esm module.
   pub namespace_ref: SymbolRef,
   pub meta: ImportRecordMeta,
+  /// `{ type: 'json' }` in `import data from './data.json' with { type: 'json' }`.
+  pub attributes: ImportAttributes,
   /// Information about the dynamic import expression, if this is a dynamic import.
   /// Contains the statement index and AST node ID for tracking purposes.
   ///
@@ -109,6 +119,10 @@ pub struct ImportRecord<State: Debug + Clone> {
 impl<State: Debug + Clone> ImportRecord<State> {
   pub fn is_unspanned(&self) -> bool {
     self.meta.contains(ImportRecordMeta::IsUnspannedImport)
+  }
+
+  pub fn is_defer_phase(&self) -> bool {
+    self.meta.contains(ImportRecordMeta::DeferPhase)
   }
 }
 
@@ -135,7 +149,6 @@ impl RawImportRecord {
     namespace_ref: SymbolRef,
     span: Span,
     importer_span: Span,
-    assert_module_type: Option<ModuleType>,
     dynamic_import_expr_info: Option<Box<DynamicImportExprInfo>>,
   ) -> RawImportRecord {
     RawImportRecord {
@@ -143,11 +156,8 @@ impl RawImportRecord {
       kind,
       namespace_ref,
       meta: ImportRecordMeta::empty(),
-      state: ImportRecordStateInit {
-        span,
-        importer_span,
-        asserted_module_type: assert_module_type,
-      },
+      state: ImportRecordStateInit { span, importer_span },
+      attributes: ImportAttributes::default(),
       dynamic_import_expr_info,
     }
   }
@@ -164,6 +174,7 @@ impl RawImportRecord {
       kind: self.kind,
       namespace_ref: self.namespace_ref,
       meta: self.meta,
+      attributes: self.attributes,
       dynamic_import_expr_info: self.dynamic_import_expr_info,
     }
   }

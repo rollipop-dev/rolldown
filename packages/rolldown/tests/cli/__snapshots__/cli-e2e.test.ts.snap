@@ -10,7 +10,7 @@ OPTIONS
   --config -c, <filename>     Path to the config file (default: \`rolldown.config.js\`).
   --dir -d, <dir>             Output directory, defaults to \`dist\` if \`file\` is not set.
   --external -e, <external>   Comma-separated list of module ids to exclude from the bundle \`<module-id>,...\`.
-  --format -f, <format>       Output format of the generated bundle (supports esm, cjs, and iife).
+  --format -f, <format>       Output format of the generated bundle (supports esm, cjs, iife, and umd).
   --globals -g, <globals>     Global variable of UMD / IIFE dependencies (syntax: \`key:value\`).
   --help -h,                  Show help.
   --minify -m,                Minify the bundled file.
@@ -31,13 +31,17 @@ OPTIONS
   --checks.commonJsVariableInEsm Whether to emit warnings when a CommonJS variable is used in an ES module.
   --checks.configurationFieldConflict Whether to emit warnings when a config value is overridden by another config value with a higher priority.
   --checks.couldNotCleanDirectory Whether to emit warnings when Rolldown could not clean the output directory.
+  --checks.deprecatedImportAssertion Whether to emit warnings when an import uses the legacy \`assert\` keyword instead of \`with\`.
+  --checks.droppedImportAttribute Whether to emit warnings when the import attributes of an external module are dropped because the output format is not ESM.
   --checks.duplicateShebang   Whether to emit warnings when both the code and postBanner contain shebang.
   --checks.emptyImportMeta    Whether to emit warnings when \`import.meta\` is not supported with the output format and is replaced with an empty object (\`{}\`).
   --checks.eval               Whether to emit warnings when detecting uses of direct \`eval\`s.
   --checks.filenameConflict   Whether to emit warnings when files generated have the same name with different contents.
   --checks.importIsUndefined  Whether to emit warnings when an imported variable is not exported.
+  --checks.ineffectiveChunkOptimization Whether to emit warnings when \`experimental.chunkOptimization.avoidRedundantChunkLoads\` cannot fold modules into the chunks that already load them, because the chunk graph it plans on has an import cycle before any fold.
   --checks.ineffectiveDynamicImport Whether to emit warnings when a module is dynamically imported but also statically imported, making the dynamic import ineffective for code splitting.
   --checks.invalidAnnotation  Whether to emit warnings when a \`#__PURE__\` / \`@__PURE__\` annotation has no effect due to its position.
+  --checks.invalidImportAttribute Whether to emit warnings when the options of a dynamic import are not statically analyzable while \`experimental.importAttributes\` is on.
   --checks.largeBarrelModules Whether to emit info logs when a barrel module has a very large number of re-exports (more than 5000).
   --checks.missingGlobalName  Whether to emit warnings when the \`output.globals\` option is missing when needed.
   --checks.missingNameOptionForIifeExport Whether to emit warnings when the \`output.name\` option is missing when needed.
@@ -59,7 +63,8 @@ OPTIONS
   --configLoader <loader>     How to load the config file (bundle, native).
   --context <context>         The entity top-level \`this\` represents.
   --cwd <cwd>                 Current working directory.
-  --devtools.sessionId <devtools.sessionId>Used to name the build.
+  --devtools.mode <devtools.mode>'full' (default): write JSON-lines devtools logs. 'report': write a small build report to node_modules/.rolldown/report/ instead.
+  --devtools.sessionId <devtools.sessionId>Name of the 'full' mode log folder, node_modules/.rolldown/<sessionId>/.
   --dynamicImportInCjs        Dynamic import in CJS output.
   --entryFileNames <name>     Name pattern for emitted entry chunks.
   --environment <environment> Pass additional settings to the config file via process.ENV.
@@ -76,13 +81,14 @@ OPTIONS
   --input <input>             Entry file.
   --intro <intro>             Code to insert the top of the bundled file (inside the wrapper function).
   --keepNames                 Keep function and class names after bundling.
-  --lazyImports               Defer evaluating statically imported modules until first binding access (rollipop format only).
+  --lazyImports               Deprecated: use \`import defer\` instead. Defer evaluating statically imported modules until first binding access (rollipop format only).
   --legalComments <legalComments>Control legal comments in the output.
   --logLevel <logLevel>       Log level (silent, info, debug, warn).
-  --makeAbsoluteExternalsRelative Prevent normalization of external imports.
   --minifyInternalExports     Minify internal exports.
   --moduleTypes <types>       Module types for customized extensions.
   --no-externalLiveBindings   Disable external live bindings.
+  --no-makeAbsoluteExternalsRelative Disable normalization of external imports.
+  --no-polyfillRequire        Disable require polyfill injection.
   --no-preserveEntrySignatures Avoid facade chunks for entry points.
   --no-treeshake              Disable treeshaking.
   --optimization.inlineConst <optimization.inlineConst>Enable crossmodule constant inlining.
@@ -90,7 +96,6 @@ OPTIONS
   --outro <outro>             Code to insert the bottom of the bundled file (inside the wrapper function).
   --paths <paths>             Maps external module IDs to paths.
   --persistentCache           Enable persistent transform cache to disk.
-  --polyfillRequire           Disable require polyfill injection.
   --postBanner <postBanner>   A string to prepend to the top of each chunk. Applied after the \`renderChunk\` hook and minification.
   --postFooter <postFooter>   A string to append to the bottom of each chunk. Applied after the \`renderChunk\` hook and minification.
   --preserveModules           Preserve module structure.
@@ -118,7 +123,6 @@ OPTIONS
   --transform.inject <transform.inject>Inject import statements on demand.
   --transform.jsx <transform.jsx>.
   --transform.plugins.styledComponents <transform.plugins.styledComponents>.
-  --transform.plugins.taggedTemplateEscape .
   --transform.target <transform.target>The JavaScript target environment.
   --transform.typescript.allowDeclareFields .
   --transform.typescript.allowNamespaces .
@@ -127,8 +131,6 @@ OPTIONS
   --transform.typescript.jsxPragma <transform.typescript.jsxPragma>.
   --transform.typescript.jsxPragmaFrag <transform.typescript.jsxPragmaFrag>.
   --transform.typescript.onlyRemoveTypeImports .
-  --transform.typescript.optimizeConstEnums .
-  --transform.typescript.optimizeEnums .
   --transform.typescript.removeClassFieldsWithoutInitializer .
   --transform.typescript.rewriteImportExtensions <transform.typescript.rewriteImportExtensions>.
   --tsconfig <tsconfig>       Path to the tsconfig.json file.
@@ -167,7 +169,7 @@ OPTIONS
   --config -c, <filename>     Path to the config file (default: \`rolldown.config.js\`).
   --dir -d, <dir>             Output directory, defaults to \`dist\` if \`file\` is not set.
   --external -e, <external>   Comma-separated list of module ids to exclude from the bundle \`<module-id>,...\`.
-  --format -f, <format>       Output format of the generated bundle (supports esm, cjs, and iife).
+  --format -f, <format>       Output format of the generated bundle (supports esm, cjs, iife, and umd).
   --globals -g, <globals>     Global variable of UMD / IIFE dependencies (syntax: \`key:value\`).
   --help -h,                  Show help.
   --minify -m,                Minify the bundled file.
@@ -188,13 +190,17 @@ OPTIONS
   --checks.commonJsVariableInEsm Whether to emit warnings when a CommonJS variable is used in an ES module.
   --checks.configurationFieldConflict Whether to emit warnings when a config value is overridden by another config value with a higher priority.
   --checks.couldNotCleanDirectory Whether to emit warnings when Rolldown could not clean the output directory.
+  --checks.deprecatedImportAssertion Whether to emit warnings when an import uses the legacy \`assert\` keyword instead of \`with\`.
+  --checks.droppedImportAttribute Whether to emit warnings when the import attributes of an external module are dropped because the output format is not ESM.
   --checks.duplicateShebang   Whether to emit warnings when both the code and postBanner contain shebang.
   --checks.emptyImportMeta    Whether to emit warnings when \`import.meta\` is not supported with the output format and is replaced with an empty object (\`{}\`).
   --checks.eval               Whether to emit warnings when detecting uses of direct \`eval\`s.
   --checks.filenameConflict   Whether to emit warnings when files generated have the same name with different contents.
   --checks.importIsUndefined  Whether to emit warnings when an imported variable is not exported.
+  --checks.ineffectiveChunkOptimization Whether to emit warnings when \`experimental.chunkOptimization.avoidRedundantChunkLoads\` cannot fold modules into the chunks that already load them, because the chunk graph it plans on has an import cycle before any fold.
   --checks.ineffectiveDynamicImport Whether to emit warnings when a module is dynamically imported but also statically imported, making the dynamic import ineffective for code splitting.
   --checks.invalidAnnotation  Whether to emit warnings when a \`#__PURE__\` / \`@__PURE__\` annotation has no effect due to its position.
+  --checks.invalidImportAttribute Whether to emit warnings when the options of a dynamic import are not statically analyzable while \`experimental.importAttributes\` is on.
   --checks.largeBarrelModules Whether to emit info logs when a barrel module has a very large number of re-exports (more than 5000).
   --checks.missingGlobalName  Whether to emit warnings when the \`output.globals\` option is missing when needed.
   --checks.missingNameOptionForIifeExport Whether to emit warnings when the \`output.name\` option is missing when needed.
@@ -216,7 +222,8 @@ OPTIONS
   --configLoader <loader>     How to load the config file (bundle, native).
   --context <context>         The entity top-level \`this\` represents.
   --cwd <cwd>                 Current working directory.
-  --devtools.sessionId <devtools.sessionId>Used to name the build.
+  --devtools.mode <devtools.mode>'full' (default): write JSON-lines devtools logs. 'report': write a small build report to node_modules/.rolldown/report/ instead.
+  --devtools.sessionId <devtools.sessionId>Name of the 'full' mode log folder, node_modules/.rolldown/<sessionId>/.
   --dynamicImportInCjs        Dynamic import in CJS output.
   --entryFileNames <name>     Name pattern for emitted entry chunks.
   --environment <environment> Pass additional settings to the config file via process.ENV.
@@ -233,13 +240,14 @@ OPTIONS
   --input <input>             Entry file.
   --intro <intro>             Code to insert the top of the bundled file (inside the wrapper function).
   --keepNames                 Keep function and class names after bundling.
-  --lazyImports               Defer evaluating statically imported modules until first binding access (rollipop format only).
+  --lazyImports               Deprecated: use \`import defer\` instead. Defer evaluating statically imported modules until first binding access (rollipop format only).
   --legalComments <legalComments>Control legal comments in the output.
   --logLevel <logLevel>       Log level (silent, info, debug, warn).
-  --makeAbsoluteExternalsRelative Prevent normalization of external imports.
   --minifyInternalExports     Minify internal exports.
   --moduleTypes <types>       Module types for customized extensions.
   --no-externalLiveBindings   Disable external live bindings.
+  --no-makeAbsoluteExternalsRelative Disable normalization of external imports.
+  --no-polyfillRequire        Disable require polyfill injection.
   --no-preserveEntrySignatures Avoid facade chunks for entry points.
   --no-treeshake              Disable treeshaking.
   --optimization.inlineConst <optimization.inlineConst>Enable crossmodule constant inlining.
@@ -247,7 +255,6 @@ OPTIONS
   --outro <outro>             Code to insert the bottom of the bundled file (inside the wrapper function).
   --paths <paths>             Maps external module IDs to paths.
   --persistentCache           Enable persistent transform cache to disk.
-  --polyfillRequire           Disable require polyfill injection.
   --postBanner <postBanner>   A string to prepend to the top of each chunk. Applied after the \`renderChunk\` hook and minification.
   --postFooter <postFooter>   A string to append to the bottom of each chunk. Applied after the \`renderChunk\` hook and minification.
   --preserveModules           Preserve module structure.
@@ -275,7 +282,6 @@ OPTIONS
   --transform.inject <transform.inject>Inject import statements on demand.
   --transform.jsx <transform.jsx>.
   --transform.plugins.styledComponents <transform.plugins.styledComponents>.
-  --transform.plugins.taggedTemplateEscape .
   --transform.target <transform.target>The JavaScript target environment.
   --transform.typescript.allowDeclareFields .
   --transform.typescript.allowNamespaces .
@@ -284,8 +290,6 @@ OPTIONS
   --transform.typescript.jsxPragma <transform.typescript.jsxPragma>.
   --transform.typescript.jsxPragmaFrag <transform.typescript.jsxPragmaFrag>.
   --transform.typescript.onlyRemoveTypeImports .
-  --transform.typescript.optimizeConstEnums .
-  --transform.typescript.optimizeEnums .
   --transform.typescript.removeClassFieldsWithoutInitializer .
   --transform.typescript.rewriteImportExtensions <transform.typescript.rewriteImportExtensions>.
   --tsconfig <tsconfig>       Path to the tsconfig.json file.
@@ -324,7 +328,7 @@ OPTIONS
   --config -c, <filename>     Path to the config file (default: \`rolldown.config.js\`).
   --dir -d, <dir>             Output directory, defaults to \`dist\` if \`file\` is not set.
   --external -e, <external>   Comma-separated list of module ids to exclude from the bundle \`<module-id>,...\`.
-  --format -f, <format>       Output format of the generated bundle (supports esm, cjs, and iife).
+  --format -f, <format>       Output format of the generated bundle (supports esm, cjs, iife, and umd).
   --globals -g, <globals>     Global variable of UMD / IIFE dependencies (syntax: \`key:value\`).
   --help -h,                  Show help.
   --minify -m,                Minify the bundled file.
@@ -345,13 +349,17 @@ OPTIONS
   --checks.commonJsVariableInEsm Whether to emit warnings when a CommonJS variable is used in an ES module.
   --checks.configurationFieldConflict Whether to emit warnings when a config value is overridden by another config value with a higher priority.
   --checks.couldNotCleanDirectory Whether to emit warnings when Rolldown could not clean the output directory.
+  --checks.deprecatedImportAssertion Whether to emit warnings when an import uses the legacy \`assert\` keyword instead of \`with\`.
+  --checks.droppedImportAttribute Whether to emit warnings when the import attributes of an external module are dropped because the output format is not ESM.
   --checks.duplicateShebang   Whether to emit warnings when both the code and postBanner contain shebang.
   --checks.emptyImportMeta    Whether to emit warnings when \`import.meta\` is not supported with the output format and is replaced with an empty object (\`{}\`).
   --checks.eval               Whether to emit warnings when detecting uses of direct \`eval\`s.
   --checks.filenameConflict   Whether to emit warnings when files generated have the same name with different contents.
   --checks.importIsUndefined  Whether to emit warnings when an imported variable is not exported.
+  --checks.ineffectiveChunkOptimization Whether to emit warnings when \`experimental.chunkOptimization.avoidRedundantChunkLoads\` cannot fold modules into the chunks that already load them, because the chunk graph it plans on has an import cycle before any fold.
   --checks.ineffectiveDynamicImport Whether to emit warnings when a module is dynamically imported but also statically imported, making the dynamic import ineffective for code splitting.
   --checks.invalidAnnotation  Whether to emit warnings when a \`#__PURE__\` / \`@__PURE__\` annotation has no effect due to its position.
+  --checks.invalidImportAttribute Whether to emit warnings when the options of a dynamic import are not statically analyzable while \`experimental.importAttributes\` is on.
   --checks.largeBarrelModules Whether to emit info logs when a barrel module has a very large number of re-exports (more than 5000).
   --checks.missingGlobalName  Whether to emit warnings when the \`output.globals\` option is missing when needed.
   --checks.missingNameOptionForIifeExport Whether to emit warnings when the \`output.name\` option is missing when needed.
@@ -373,7 +381,8 @@ OPTIONS
   --configLoader <loader>     How to load the config file (bundle, native).
   --context <context>         The entity top-level \`this\` represents.
   --cwd <cwd>                 Current working directory.
-  --devtools.sessionId <devtools.sessionId>Used to name the build.
+  --devtools.mode <devtools.mode>'full' (default): write JSON-lines devtools logs. 'report': write a small build report to node_modules/.rolldown/report/ instead.
+  --devtools.sessionId <devtools.sessionId>Name of the 'full' mode log folder, node_modules/.rolldown/<sessionId>/.
   --dynamicImportInCjs        Dynamic import in CJS output.
   --entryFileNames <name>     Name pattern for emitted entry chunks.
   --environment <environment> Pass additional settings to the config file via process.ENV.
@@ -390,13 +399,14 @@ OPTIONS
   --input <input>             Entry file.
   --intro <intro>             Code to insert the top of the bundled file (inside the wrapper function).
   --keepNames                 Keep function and class names after bundling.
-  --lazyImports               Defer evaluating statically imported modules until first binding access (rollipop format only).
+  --lazyImports               Deprecated: use \`import defer\` instead. Defer evaluating statically imported modules until first binding access (rollipop format only).
   --legalComments <legalComments>Control legal comments in the output.
   --logLevel <logLevel>       Log level (silent, info, debug, warn).
-  --makeAbsoluteExternalsRelative Prevent normalization of external imports.
   --minifyInternalExports     Minify internal exports.
   --moduleTypes <types>       Module types for customized extensions.
   --no-externalLiveBindings   Disable external live bindings.
+  --no-makeAbsoluteExternalsRelative Disable normalization of external imports.
+  --no-polyfillRequire        Disable require polyfill injection.
   --no-preserveEntrySignatures Avoid facade chunks for entry points.
   --no-treeshake              Disable treeshaking.
   --optimization.inlineConst <optimization.inlineConst>Enable crossmodule constant inlining.
@@ -404,7 +414,6 @@ OPTIONS
   --outro <outro>             Code to insert the bottom of the bundled file (inside the wrapper function).
   --paths <paths>             Maps external module IDs to paths.
   --persistentCache           Enable persistent transform cache to disk.
-  --polyfillRequire           Disable require polyfill injection.
   --postBanner <postBanner>   A string to prepend to the top of each chunk. Applied after the \`renderChunk\` hook and minification.
   --postFooter <postFooter>   A string to append to the bottom of each chunk. Applied after the \`renderChunk\` hook and minification.
   --preserveModules           Preserve module structure.
@@ -432,7 +441,6 @@ OPTIONS
   --transform.inject <transform.inject>Inject import statements on demand.
   --transform.jsx <transform.jsx>.
   --transform.plugins.styledComponents <transform.plugins.styledComponents>.
-  --transform.plugins.taggedTemplateEscape .
   --transform.target <transform.target>The JavaScript target environment.
   --transform.typescript.allowDeclareFields .
   --transform.typescript.allowNamespaces .
@@ -441,8 +449,6 @@ OPTIONS
   --transform.typescript.jsxPragma <transform.typescript.jsxPragma>.
   --transform.typescript.jsxPragmaFrag <transform.typescript.jsxPragmaFrag>.
   --transform.typescript.onlyRemoveTypeImports .
-  --transform.typescript.optimizeConstEnums .
-  --transform.typescript.optimizeEnums .
   --transform.typescript.removeClassFieldsWithoutInitializer .
   --transform.typescript.rewriteImportExtensions <transform.typescript.rewriteImportExtensions>.
   --tsconfig <tsconfig>       Path to the tsconfig.json file.
@@ -481,7 +487,7 @@ OPTIONS
   --config -c, <filename>     Path to the config file (default: \`rolldown.config.js\`).
   --dir -d, <dir>             Output directory, defaults to \`dist\` if \`file\` is not set.
   --external -e, <external>   Comma-separated list of module ids to exclude from the bundle \`<module-id>,...\`.
-  --format -f, <format>       Output format of the generated bundle (supports esm, cjs, and iife).
+  --format -f, <format>       Output format of the generated bundle (supports esm, cjs, iife, and umd).
   --globals -g, <globals>     Global variable of UMD / IIFE dependencies (syntax: \`key:value\`).
   --help -h,                  Show help.
   --minify -m,                Minify the bundled file.
@@ -502,13 +508,17 @@ OPTIONS
   --checks.commonJsVariableInEsm Whether to emit warnings when a CommonJS variable is used in an ES module.
   --checks.configurationFieldConflict Whether to emit warnings when a config value is overridden by another config value with a higher priority.
   --checks.couldNotCleanDirectory Whether to emit warnings when Rolldown could not clean the output directory.
+  --checks.deprecatedImportAssertion Whether to emit warnings when an import uses the legacy \`assert\` keyword instead of \`with\`.
+  --checks.droppedImportAttribute Whether to emit warnings when the import attributes of an external module are dropped because the output format is not ESM.
   --checks.duplicateShebang   Whether to emit warnings when both the code and postBanner contain shebang.
   --checks.emptyImportMeta    Whether to emit warnings when \`import.meta\` is not supported with the output format and is replaced with an empty object (\`{}\`).
   --checks.eval               Whether to emit warnings when detecting uses of direct \`eval\`s.
   --checks.filenameConflict   Whether to emit warnings when files generated have the same name with different contents.
   --checks.importIsUndefined  Whether to emit warnings when an imported variable is not exported.
+  --checks.ineffectiveChunkOptimization Whether to emit warnings when \`experimental.chunkOptimization.avoidRedundantChunkLoads\` cannot fold modules into the chunks that already load them, because the chunk graph it plans on has an import cycle before any fold.
   --checks.ineffectiveDynamicImport Whether to emit warnings when a module is dynamically imported but also statically imported, making the dynamic import ineffective for code splitting.
   --checks.invalidAnnotation  Whether to emit warnings when a \`#__PURE__\` / \`@__PURE__\` annotation has no effect due to its position.
+  --checks.invalidImportAttribute Whether to emit warnings when the options of a dynamic import are not statically analyzable while \`experimental.importAttributes\` is on.
   --checks.largeBarrelModules Whether to emit info logs when a barrel module has a very large number of re-exports (more than 5000).
   --checks.missingGlobalName  Whether to emit warnings when the \`output.globals\` option is missing when needed.
   --checks.missingNameOptionForIifeExport Whether to emit warnings when the \`output.name\` option is missing when needed.
@@ -530,7 +540,8 @@ OPTIONS
   --configLoader <loader>     How to load the config file (bundle, native).
   --context <context>         The entity top-level \`this\` represents.
   --cwd <cwd>                 Current working directory.
-  --devtools.sessionId <devtools.sessionId>Used to name the build.
+  --devtools.mode <devtools.mode>'full' (default): write JSON-lines devtools logs. 'report': write a small build report to node_modules/.rolldown/report/ instead.
+  --devtools.sessionId <devtools.sessionId>Name of the 'full' mode log folder, node_modules/.rolldown/<sessionId>/.
   --dynamicImportInCjs        Dynamic import in CJS output.
   --entryFileNames <name>     Name pattern for emitted entry chunks.
   --environment <environment> Pass additional settings to the config file via process.ENV.
@@ -547,13 +558,14 @@ OPTIONS
   --input <input>             Entry file.
   --intro <intro>             Code to insert the top of the bundled file (inside the wrapper function).
   --keepNames                 Keep function and class names after bundling.
-  --lazyImports               Defer evaluating statically imported modules until first binding access (rollipop format only).
+  --lazyImports               Deprecated: use \`import defer\` instead. Defer evaluating statically imported modules until first binding access (rollipop format only).
   --legalComments <legalComments>Control legal comments in the output.
   --logLevel <logLevel>       Log level (silent, info, debug, warn).
-  --makeAbsoluteExternalsRelative Prevent normalization of external imports.
   --minifyInternalExports     Minify internal exports.
   --moduleTypes <types>       Module types for customized extensions.
   --no-externalLiveBindings   Disable external live bindings.
+  --no-makeAbsoluteExternalsRelative Disable normalization of external imports.
+  --no-polyfillRequire        Disable require polyfill injection.
   --no-preserveEntrySignatures Avoid facade chunks for entry points.
   --no-treeshake              Disable treeshaking.
   --optimization.inlineConst <optimization.inlineConst>Enable crossmodule constant inlining.
@@ -561,7 +573,6 @@ OPTIONS
   --outro <outro>             Code to insert the bottom of the bundled file (inside the wrapper function).
   --paths <paths>             Maps external module IDs to paths.
   --persistentCache           Enable persistent transform cache to disk.
-  --polyfillRequire           Disable require polyfill injection.
   --postBanner <postBanner>   A string to prepend to the top of each chunk. Applied after the \`renderChunk\` hook and minification.
   --postFooter <postFooter>   A string to append to the bottom of each chunk. Applied after the \`renderChunk\` hook and minification.
   --preserveModules           Preserve module structure.
@@ -589,7 +600,6 @@ OPTIONS
   --transform.inject <transform.inject>Inject import statements on demand.
   --transform.jsx <transform.jsx>.
   --transform.plugins.styledComponents <transform.plugins.styledComponents>.
-  --transform.plugins.taggedTemplateEscape .
   --transform.target <transform.target>The JavaScript target environment.
   --transform.typescript.allowDeclareFields .
   --transform.typescript.allowNamespaces .
@@ -598,8 +608,6 @@ OPTIONS
   --transform.typescript.jsxPragma <transform.typescript.jsxPragma>.
   --transform.typescript.jsxPragmaFrag <transform.typescript.jsxPragmaFrag>.
   --transform.typescript.onlyRemoveTypeImports .
-  --transform.typescript.optimizeConstEnums .
-  --transform.typescript.optimizeEnums .
   --transform.typescript.removeClassFieldsWithoutInitializer .
   --transform.typescript.rewriteImportExtensions <transform.typescript.rewriteImportExtensions>.
   --tsconfig <tsconfig>       Path to the tsconfig.json file.
@@ -642,21 +650,6 @@ exports[`cli options for bundling > cli default options 1`] = `
 output cli default options {}
 <DIR>/index.js  chunk │ size: 0.11 kB
 
-"
-`;
-
-exports[`cli options for bundling > should handle \`--input\` and positional args as entries 1`] = `
-"
-|→ 1.js:
-
-// 1.ts
-console.log("1");
-
-
-|→ 2.js:
-
-// 2.js
-console.log("2");
 "
 `;
 
@@ -854,6 +847,22 @@ called output options hook
 "
 `;
 
+exports[`watch cli > should report a finished failed watch round 1`] = `
+[
+  "Rebuilt dist/a.js",
+  "UNRESOLVED_IMPORT",
+  "waiting for changes...",
+]
+`;
+
+exports[`watch cli > should report a finished successful watch round 1`] = `
+[
+  "Rebuilt dist/a.js",
+  "Rebuilt dist/b.js",
+  "waiting for changes...",
+]
+`;
+
 exports[`watch cli > should require both ROLLDOWN_WATCH and this.meta.watchMode to be false 1`] = `
 "process.env.ROLLUP_WATCH undefined
 process.env.ROLLDOWN_WATCH undefined
@@ -872,7 +881,6 @@ closeBundle called:"
 exports[`watch cli > should require both ROLLDOWN_WATCH and this.meta.watchMode to be true 1`] = `
 "process.env.ROLLUP_WATCH true
 process.env.ROLLDOWN_WATCH true
-Waiting for changes...
 options called:
 this.meta.watchMode true
 process.env.ROLLUP_WATCH true

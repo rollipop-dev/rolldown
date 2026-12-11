@@ -19,16 +19,7 @@ impl PluginContextMeta {
     self.inner.get(&TypeId::of::<T>()).and_then(|v| v.clone().downcast::<T>().ok())
   }
 
-  pub fn get_or_insert_default<T: Any + Send + Sync + Default>(&self) -> Arc<T> {
-    self
-      .inner
-      .entry(TypeId::of::<T>())
-      .or_insert_with(|| Arc::new(T::default()))
-      .clone()
-      .downcast::<T>()
-      .expect("PluginContextMeta: type mismatch for inserted value")
-  }
-
+  // MARK: - Rollipop
   pub fn get_or_insert_with<T: Any + Send + Sync>(&self, f: impl FnOnce() -> T) -> Arc<T> {
     self
       .inner

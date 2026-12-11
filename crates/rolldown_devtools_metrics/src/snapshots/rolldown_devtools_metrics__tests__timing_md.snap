@@ -1,0 +1,40 @@
+---
+source: crates/rolldown_devtools_metrics/src/tests.rs
+expression: "render::render_timing(&report)"
+---
+# Build Timing
+
+- **Total build**: 100.0 ms — scan 60.0 ms + generate 40.0 ms
+
+## Hook cost by plugin & type
+
+Durations are measured at event emission and summed across concurrent calls, so they can exceed wall-clock on parallel builds. No-op = the call returned nothing (resolveId/load/renderChunk returned nothing; transform returned the code unchanged). A high no-op share on a hot hook can mean the plugin should declare a hook filter.
+
+| Plugin | Hook | Calls | No-op | Time |
+| --- | --- | --- | --- | --- |
+| `test-plugin` | transform | 2 | 1 (50%) | 7.0 ms |
+| `test-plugin` | resolveId | 2 | 1 (50%) | 3.0 ms |
+| `test-plugin` | load | 1 | 1 (100%) | 1.0 ms |
+
+## Hooks that returned nothing
+
+Hooks with no-op calls (top 10): JavaScript plugin hooks first, the most no-op calls first, then Rust plugin hooks, which cost little per call. A no-op call returned nothing, or returned the code unchanged, and a JavaScript hook still paid the Rust→JavaScript crossing. Returning nothing does not mean the call had no effect: a hook can emit files or record state and still return nothing. "all" = every call; "most" = at least nine calls in ten. A hook filter can skip the calls where the hook returns before doing anything.
+
+| Plugin | Hook | Calls | No-op | Share |
+| --- | --- | --- | --- | --- |
+| `test-plugin` | resolveId | 2 | 1 | 50% |
+| `test-plugin` | transform | 2 | 1 | 50% |
+| `test-plugin` | load | 1 | 1 | all |
+
+## Slowest plugins (all hooks)
+
+| Plugin | Calls | Time |
+| --- | --- | --- |
+| `test-plugin` | 5 | 11.0 ms |
+
+## Transform hotspots (modules)
+
+| Time | Calls | Module |
+| --- | --- | --- |
+| 5.0 ms | 1 | `src/a.ts` |
+| 2.0 ms | 1 | `src/b.ts` |

@@ -20,7 +20,7 @@ async function generate(
     const engine = await dev(
       {
         ...inputOptions,
-        experimental: { devMode: { implement: '', skipCommonRuntimeInjection: true } },
+        experimental: { devMode: { implement: '' } },
       },
       output,
       {

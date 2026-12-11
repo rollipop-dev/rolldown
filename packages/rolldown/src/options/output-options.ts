@@ -16,8 +16,8 @@ export type GeneratedCodePreset = 'es5' | 'es2015';
 
 export interface GeneratedCodeOptions {
   /**
-   * Whether to use Symbol.toStringTag for namespace objects.
-   * @default false
+   * Whether to use `Symbol.toStringTag` for namespace objects.
+   * @default `true` with the `'es2015'` preset and `false` with the `'es5'` preset
    */
   symbols?: boolean;
   /**
@@ -413,7 +413,7 @@ export interface OutputOptions {
    * - `[hash]`: A hash based only on the content of the final generated chunk, including transformations in `renderChunk` and any referenced file hashes. You can also set a specific hash length via e.g. `[hash:10]`. By default, it will create a base-64 hash. If you need a reduced character set, see {@linkcode hashCharacters | output.hashCharacters}.
    * - `[name]`: The file name (without extension) of the entry point, unless the object form of input was used to define a different name.
    *
-   * Forward slashes (`/`) can be used to place files in sub-directories. This pattern will also be used for every file when setting the {@linkcode preserveModules | output.preserveModules} option.
+   * Forward slashes (`/`) can be used to place files in sub-directories. This pattern will also be used for every file when setting the {@linkcode preserveModules | output.preserveModules} option. Note that in this case, `[name]` will include the relative path from the output root and possibly the original file extension if it was not one of `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, or `.cts`.
    *
    * See also {@linkcode assetFileNames | output.assetFileNames}, {@linkcode chunkFileNames | output.chunkFileNames}.
    *
@@ -480,6 +480,7 @@ export interface OutputOptions {
   name?: string;
   /**
    * Specifies `id: variableName` pairs necessary for {@link InputOptions.external | external} imports in `umd` / `iife` {@link OutputOptions.format | formats}.
+   * The `id` does not include import attributes.
    *
    * @example
    * ```js
@@ -507,7 +508,8 @@ export interface OutputOptions {
    */
   globals?: Record<string, string> | GlobalsFunction;
   /**
-   * Maps {@link InputOptions.external | external} module IDs to paths.
+   * Maps {@link InputOptions.external | external} module IDs to paths. The ID does not include
+   * import attributes.
    *
    * Allows customizing the path used when importing external dependencies.
    * This is particularly useful for loading dependencies from CDNs or custom locations.
@@ -538,9 +540,11 @@ export interface OutputOptions {
    */
   paths?: Record<string, string> | PathsFunction;
   /**
-   * Which language features Rolldown can safely use in generated code.
+   * Controls language features in the wrappers and helpers Rolldown generates.
+   * To lower syntax in input code, use {@linkcode https://rolldown.rs/reference/InputOptions.transform#target | transform.target}.
    *
-   * This will not transpile any user code but only change the code Rolldown uses in wrappers and helpers.
+   * Rolldown does not support ES5 output. Its runtime helpers can use ES2015 syntax such as
+   * arrow functions even with ES5 input and `preset` set to `'es5'`.
    */
   generatedCode?: Partial<GeneratedCodeOptions>;
   /**
@@ -569,6 +573,8 @@ export interface OutputOptions {
    * Whether to keep external dynamic imports as `import(...)` expressions in CommonJS output.
    *
    * If set to `false`, external dynamic imports will be rewritten to use `require(...)` calls.
+   * An `import()` with a second argument, such as `{ with: { type: 'json' } }`, stays an
+   * `import()`, because `require()` cannot carry import attributes.
    * This may be necessary to support environments that do not support dynamic `import()` in CommonJS modules like old Node.js versions.
    *
    * @default true
@@ -787,6 +793,8 @@ export interface OutputOptions {
    *
    * When enabled, Rolldown wraps ESM modules so their bodies run in source order regardless of chunk placement. Interop wrappers for CommonJS and require-of-ESM modules are unchanged, and external modules are not affected. `experimental.onDemandWrapping` replaces wrap-all with a conservative plan derived from predicted chunk execution hazards.
    *
+   * Without this option, a module in an entry chunk runs after the common chunks that the entry imports, even when the entry imports it first. See [Respecting Execution Order doesn't take precedence](https://rolldown.rs/in-depth/automatic-code-splitting#respecting-execution-order-doesn-t-take-precedence).
+   *
    * > [!WARNING]
    * > Enabling this option increases bundle size because wrapped modules need runtime init helpers.
    *
@@ -831,13 +839,22 @@ export interface OutputOptions {
    * with eager evaluation (the first one whose binding is read), which can
    * surface TDZ errors in code that relied on the eager order; `exclude` the
    * module that has to run first.
+   *
+   * Cannot be combined with `experimental.importDefer`.
+   *
+   * @deprecated Use `import defer` (`experimental.importDefer`) instead, which defers the
+   * modules that the source marks explicitly. `lazyImports` will be removed in a future
+   * release.
    * @default false
    */
   lazyImports?: boolean | LazyImportsOptions;
 }
 
 // MARK: - Rollipop
-/** @see {@linkcode OutputOptions.lazyImports | lazyImports} */
+/**
+ * @see {@linkcode OutputOptions.lazyImports | lazyImports}
+ * @deprecated `lazyImports` is deprecated in favor of `import defer` (`experimental.importDefer`).
+ */
 export interface LazyImportsOptions {
   /**
    * Modules that are always evaluated eagerly when imported, matched against
@@ -1048,11 +1065,14 @@ export type CodeSplittingGroup = {
    *
    * Enabling this option reduces the chance of generating circular chunks.
    *
-   * If you want to disable this behavior, it's recommended to both set
-   * - {@linkcode InputOptions.preserveEntrySignatures | preserveEntrySignatures}: `false | 'allow-extension'`
-   * - {@linkcode OutputOptions.strictExecutionOrder | strictExecutionOrder}: `true`
+   * If you want to disable this behavior, it's recommended to enable
+   * {@linkcode OutputOptions.strictExecutionOrder | strictExecutionOrder} to avoid generating invalid chunks.
    *
-   * to avoid generating invalid chunks.
+   * When a group sets this to `false`, it supports setting
+   * {@linkcode InputOptions.preserveEntrySignatures | preserveEntrySignatures} to `false` or `'allow-extension'`.
+   * `'strict'` requires `strictExecutionOrder`.
+   * Rolldown rejects `'exports-only'` for these groups.
+   * If the signature is omitted, Rolldown warns and uses `'allow-extension'`.
    *
    * @default true
    */
@@ -1096,8 +1116,9 @@ export type AdvancedChunksGroup = CodeSplittingGroup;
 export type ExperimentalInlineCommonChunksOptions = {
   /**
    * Inline eligible automatic common chunks whose size is strictly smaller than this value.
-   * Size is the sum of their modules' transformed source sizes in bytes, before rendering,
-   * minification and compression.
+   * Size is the sum of their modules' sizes in bytes, before rendering, minification and
+   * compression. A module's size is the `declaredModuleSize` a `load` or `transform` hook
+   * returns, or else the size of its transformed source.
    *
    * Must be a non-negative safe integer or `Infinity`. `0` disables inlining.
    * `Infinity` removes the size limit.
@@ -1105,6 +1126,15 @@ export type ExperimentalInlineCommonChunksOptions = {
    * @default 0
    */
   maxSize?: number;
+  /**
+   * Keep a common chunk as a file when its size times the number of files beyond the first that
+   * would print a copy reaches this value. Size is measured as for `maxSize`.
+   *
+   * Must be a non-negative safe integer or `Infinity`. `Infinity` removes the limit.
+   *
+   * @default Infinity
+   */
+  maxDuplicatedSize?: number;
   /**
    * A matcher for module ids, or an array of them: a string (matched as a regular expression), a
    * RegExp, or a function, each applied like {@linkcode CodeSplittingGroup.test | test}. A common

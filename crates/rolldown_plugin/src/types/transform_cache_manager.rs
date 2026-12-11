@@ -57,6 +57,14 @@ impl SerializableEntry {
               map: map.to_json_string(),
             })
           }
+          // A native MagicString map is generated on first use, so it is stored like a
+          // transform map.
+          SourcemapChainElement::MagicString((idx, pending)) => {
+            Some(SerializableSourcemapChainElement::Transform {
+              plugin_idx: idx.raw(),
+              map: pending.get().to_json_string(),
+            })
+          }
           SourcemapChainElement::Omitted { plugin_idx, plugin_name } => {
             Some(SerializableSourcemapChainElement::Omitted {
               plugin_idx: plugin_idx.raw(),

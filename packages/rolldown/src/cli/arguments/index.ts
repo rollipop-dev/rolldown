@@ -158,26 +158,14 @@ export function parseCliArguments(): NormalizedCliOptions & {
   // Post-processing
 
   // CAC collects arguments behind `--` in a separate `--` key.
-  // This is unknown to the bundler.
+  // Preserve them as positionals before removing the parser-specific key.
+  // See internal-docs/cli/implementation.md.
+  parsedInput.push(...parsedOptions['--']);
   delete parsedOptions['--'];
 
   // Remove short-alias keys (cac/mri duplicates them alongside the full name)
   for (const short of shortAliases) {
     delete parsedOptions[short];
-  }
-
-  // Prototype pollution guard
-  for (const key of Object.keys(parsedOptions)) {
-    if (
-      key === '__proto__' ||
-      key === 'constructor' ||
-      key === 'prototype' ||
-      key.startsWith('__proto__.') ||
-      key.startsWith('constructor.') ||
-      key.startsWith('prototype.')
-    ) {
-      delete parsedOptions[key];
-    }
   }
 
   // Unknown option detection + warning

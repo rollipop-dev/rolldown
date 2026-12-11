@@ -1,5 +1,8 @@
 # Rollipop lazy imports & cached interop namespaces — Implementation
 
+> **Deprecated:** `output.lazyImports` will be removed in favor of `import defer`
+> ([../rollipop-import-defer/implementation.md](../rollipop-import-defer/implementation.md)).
+
 > The rationale and principles behind this live in [design.md](./design.md).
 
 ## Summary

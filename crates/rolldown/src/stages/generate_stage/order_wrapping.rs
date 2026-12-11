@@ -12,7 +12,7 @@ use crate::{
   utils::external_import_interop::import_record_needs_interop,
 };
 use itertools::Itertools;
-use oxc::ast::ast::{Declaration, ExportDefaultDeclarationKind, Statement};
+use oxc::semantic::NodeId;
 use oxc_index::{IndexVec, index_vec};
 use rolldown_common::{
   Chunk, ChunkIdx, ChunkKind, ChunkMeta, EcmaViewMeta, EntryPointKind, ImportKind, ImportRecordIdx,
@@ -21,7 +21,6 @@ use rolldown_common::{
   UsedSymbolRefsBuilder, WrapKind,
 };
 use rolldown_ecmascript::EcmaAst;
-use rolldown_ecmascript_utils::StatementExt;
 use rolldown_utils::concat_string;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -29,6 +28,7 @@ use super::{
   GenerateStage,
   chunk_ext::{ChunkCreationReason, ChunkDebugExt},
   chunk_optimizer::RuntimeMergeCascade,
+  dynamic_entry_namespace::is_pure_dynamic_entry_chunk,
   order_analysis::{OrderAnalysis, OrderWrapPlan},
   order_wrap_state::{
     OrderCjsCarrierKey, OrderCjsCarrierSpec, OrderImportKey, OrderImportOverlay, OrderWrapState,
@@ -48,6 +48,8 @@ struct LiveDynamicImporter {
   trigger_chunk: Option<ChunkIdx>,
 }
 
+type DynamicImportSite = (ModuleIdx, StmtInfoIdx, NodeId, ImportRecordIdx);
+
 pub(super) struct OrderLoweringInput<'a> {
   pub(super) plan: &'a OrderWrapPlan,
   pub(super) modules: &'a IndexModules,
@@ -59,6 +61,7 @@ pub(super) struct OrderLoweringInput<'a> {
   pub(super) star_reexport_records_by_imported_symbol:
     &'a FxHashMap<SymbolRef, Vec<Vec<(ModuleIdx, ImportRecordIdx)>>>,
   pub(super) member_read_star_reexport_paths: &'a [MemberReadStarReexportPath],
+  pub(super) kept_inlined_constant_reads: &'a FxHashSet<SymbolRef>,
   pub(super) used_symbol_refs_builder: &'a UsedSymbolRefsBuilder,
   pub(super) cyclic_modules: &'a FxHashSet<ModuleIdx>,
   pub(super) tree_shaking: bool,
@@ -104,62 +107,13 @@ pub(super) fn order_wrapper_is_reexport_transparent(
   ast: Option<&EcmaAst>,
   keep_names: bool,
 ) -> bool {
-  matches!(
-    meta.concatenated_wrapped_module_kind,
-    rolldown_common::ConcatenateWrappedModuleKind::None
-  ) && meta.shimmed_missing_exports.is_empty()
+  meta.shimmed_missing_exports.is_empty()
     && meta.execution_dependencies.is_empty()
-    && ast.is_some_and(|ast| {
-      ast.program().body.iter().all(|stmt| statement_has_no_local_wrapper_body(stmt, keep_names))
-    })
-}
-
-fn statement_has_no_local_wrapper_body(stmt: &Statement, keep_names: bool) -> bool {
-  // Static import/re-export statements may lower to init forwarding or namespace glue, but that
-  // work is routed per consumer for transparent wrappers and is not a module-local executable body.
-  if stmt.is_module_declaration_with_source() {
-    return true;
-  }
-  match stmt {
-    Statement::FunctionDeclaration(_) => !keep_names,
-    Statement::ExportDefaultDeclaration(export) => {
-      matches!(export.declaration, ExportDefaultDeclarationKind::FunctionDeclaration(_))
-        && !keep_names
-    }
-    Statement::ExportDeclaration(export) => match &export.declaration {
-      Declaration::FunctionDeclaration(_) => !keep_names,
-      _ => false,
-    },
-    Statement::ExportNamedDeclaration(_) => true,
-    _ => false,
-  }
-}
-
-fn statement_is_direct_reexport(stmt: &Statement) -> bool {
-  matches!(stmt, Statement::ExportAllDeclaration(_) | Statement::ExportFromDeclaration(_))
+    && ast.is_some_and(|ast| ast.has_only_imports_export_clauses_or_functions(!keep_names))
 }
 
 pub(super) fn synchronous_cycle_modules(modules: &IndexModules) -> FxHashSet<ModuleIdx> {
-  let mut graph = petgraph::prelude::DiGraphMap::<ModuleIdx, ()>::new();
-  for module in modules.iter().filter_map(|module| module.as_normal()) {
-    graph.add_node(module.idx);
-    for rec in &module.import_records {
-      if matches!(rec.kind, ImportKind::Import | ImportKind::Require)
-        && let Some(importee_idx) = rec.resolved_module
-        && modules[importee_idx].is_normal()
-      {
-        graph.add_edge(module.idx, importee_idx, ());
-      }
-    }
-  }
-
-  let mut cyclic = FxHashSet::default();
-  for component in petgraph::algo::tarjan_scc(&graph) {
-    if component.len() > 1 || graph.contains_edge(component[0], component[0]) {
-      cyclic.extend(component);
-    }
-  }
-  cyclic
+  crate::utils::synchronous_cycle_modules(modules, |_, _| true)
 }
 
 /// Eligibility here must stay independent of the order-wrap plan: pre-chunk placement, the
@@ -214,10 +168,6 @@ pub(super) fn consumer_local_reexport_plan(
       let meta = &input.linking[module_idx];
       if meta.has_dynamic_exports
         || meta.is_tla_or_contains_tla_dependency
-        || !matches!(
-          meta.concatenated_wrapped_module_kind,
-          rolldown_common::ConcatenateWrappedModuleKind::None
-        )
         || !meta.shimmed_missing_exports.is_empty()
       {
         continue;
@@ -225,10 +175,10 @@ pub(super) fn consumer_local_reexport_plan(
       let Some(ast) = input.asts[module_idx].as_ref() else {
         continue;
       };
-      if ast.program().body.is_empty()
-        || !ast.program().body.iter().enumerate().all(|(stmt_idx, stmt)| {
-          !meta.stmt_info_included.has_bit(StmtInfoIdx::from(stmt_idx + 1))
-            || statement_is_direct_reexport(stmt)
+      let reexports = ast.direct_reexport_flags();
+      if reexports.len() == 0
+        || !reexports.enumerate().all(|(stmt_idx, is_reexport)| {
+          !meta.stmt_info_included.has_bit(StmtInfoIdx::from(stmt_idx + 1)) || is_reexport
         })
       {
         continue;
@@ -355,13 +305,14 @@ pub(super) fn consumer_local_reexport_plan(
     }
   }
 
-  let records = consumer_local_reexport_records(input, &required_modules);
+  let records = consumer_local_reexport_records(input, &required_modules, &accepted_modules);
   ConsumerLocalReexportPlan { modules, carriers, records }
 }
 
 fn consumer_local_reexport_records(
   input: &OrderLoweringInput<'_>,
   required_modules: &FxHashSet<ModuleIdx>,
+  route_modules: &FxHashSet<ModuleIdx>,
 ) -> Vec<(ModuleIdx, ImportRecordIdx)> {
   if !input.tree_shaking {
     return Vec::new();
@@ -372,10 +323,6 @@ fn consumer_local_reexport_records(
       && !meta.has_dynamic_exports
       && !meta.is_tla_or_contains_tla_dependency
       && meta.shimmed_missing_exports.is_empty()
-      && matches!(
-        meta.concatenated_wrapped_module_kind,
-        rolldown_common::ConcatenateWrappedModuleKind::None
-      )
       && !input.cyclic_modules.contains(&module_idx)
       && !required_modules.contains(&module_idx)
   };
@@ -385,7 +332,9 @@ fn consumer_local_reexport_records(
     .filter_map(|module| {
       let module = module.as_normal()?;
       let meta = &input.linking[module.idx];
+      // A route owns no init calls, so it can't be a mixed module.
       (meta.is_included
+        && !route_modules.contains(&module.idx)
         && supported_module(module.idx)
         && !matches!(
           module.side_effects,
@@ -396,12 +345,8 @@ fn consumer_local_reexport_records(
             | ModuleNamespaceIncludedReason::ReExportDynamicExports,
         )
         && input.asts[module.idx].as_ref().is_some_and(|ast| {
-          ast.program().body.iter().any(statement_is_direct_reexport)
-            && !ast
-              .program()
-              .body
-              .iter()
-              .all(|stmt| statement_has_no_local_wrapper_body(stmt, input.keep_names))
+          ast.direct_reexport_flags().any(|is_reexport| is_reexport)
+            && !ast.has_only_imports_export_clauses_or_functions(!input.keep_names)
         }))
       .then_some(module)
     })
@@ -490,10 +435,6 @@ fn independently_initialized_esm_modules(input: &OrderLoweringInput<'_>) -> FxHa
     }) && !matches!(meta.wrap_kind(), WrapKind::Cjs)
       && !meta.is_tla_or_contains_tla_dependency
       && meta.shimmed_missing_exports.is_empty()
-      && matches!(
-        meta.concatenated_wrapped_module_kind,
-        rolldown_common::ConcatenateWrappedModuleKind::None
-      )
       && !input.cyclic_modules.contains(&module_idx)
     {
       independent.insert(module_idx);
@@ -604,6 +545,77 @@ impl FrozenReexportUsage {
 }
 
 impl GenerateStage<'_> {
+  fn top_level_awaits_import(&self, &(importer, stmt, node, _): &DynamicImportSite) -> Option<()> {
+    let ast = self.ast_table[importer].as_ref()?;
+    (ast.top_level_awaited_import(stmt.index() - 1)? == node).then_some(())
+  }
+
+  pub(super) fn plan_grouped_dynamic_imports(
+    &self,
+    chunk_graph: &mut ChunkGraph,
+    order_state: &mut OrderWrapState,
+  ) -> Option<OrderAnalysis> {
+    if !self.options.has_manual_code_splitting_groups()
+      || !self.link_output.metas.iter().any(|meta| meta.is_tla_or_contains_tla_dependency)
+    {
+      return None;
+    }
+    let mut positions = index_vec![0; self.link_output.module_table.modules.len()];
+    let modules = chunk_graph.chunk_table.iter().flat_map(|chunk| &chunk.modules);
+    for (position, &module) in modules.enumerate() {
+      positions[module] = position;
+    }
+    let runtime = self.link_output.runtime.id();
+    let mut plan = OrderWrapPlan::default();
+    for (&target, entries) in &self.link_output.entries {
+      let [entry] = entries.as_slice() else { continue };
+      let Some(&facade) = chunk_graph.entry_module_to_entry_chunk.get(&target) else { continue };
+      let Some(host) = chunk_graph.module_to_chunk[target] else { continue };
+      let facade_chunk = &chunk_graph.chunk_table[facade];
+      let Some(module) = self.link_output.module_table[target].as_normal() else { continue };
+      let meta = &self.link_output.metas[target];
+      let sites = entry.related_stmt_infos.iter().filter(|&&(importer, stmt, _, record)| {
+        self.is_included_dynamic_import_record(importer, stmt, record, target)
+      });
+      let mut is_kept = self.kept_importee(target);
+      if !is_pure_dynamic_entry_chunk(facade_chunk)
+        || facade_chunk.entry_module_idx() != Some(target)
+        || !facade_chunk.modules.is_empty()
+        || !module.importers_idx.is_empty()
+        || meta.is_tla_or_contains_tla_dependency
+        || meta
+          .load_dependencies
+          .iter()
+          .any(|&dep| dep != target && dep != runtime && (module.meta.has_eval() || is_kept(dep)))
+        || !self.is_order_wrap_eligible(target)
+        || !sites.clone().any(|&(importer, ..)| {
+          chunk_graph.module_to_chunk[importer] == Some(host)
+            && positions[importer] < positions[target]
+        })
+        || sites.clone().any(|site| self.top_level_awaits_import(site).is_none())
+        || self.dynamic_entry_extraction_skip_reason(chunk_graph, facade, target).is_some()
+      {
+        continue;
+      }
+
+      plan.insert(target);
+      order_state.insert_simulated_facade_namespace(
+        module.namespace_object_ref,
+        host,
+        RuntimeHelper::ExportAll,
+        self.simulated_facade_namespace_exports(target),
+        sites.map(|site| site.0),
+      );
+      let namespaces = &mut chunk_graph.common_chunk_exported_facade_chunk_namespace;
+      namespaces.entry(host).or_default().insert(target);
+      chunk_graph.entry_module_to_entry_chunk.insert(target, host);
+      chunk_graph
+        .post_chunk_optimization_operations
+        .insert(facade, PostChunkOptimizationOperation::Removed);
+    }
+    (!plan.is_empty()).then_some(OrderAnalysis { plan })
+  }
+
   /// Returns whether the chunk topology changed.
   pub(super) fn apply_order_wraps(
     &mut self,
@@ -613,9 +625,9 @@ impl GenerateStage<'_> {
     order_state: &mut OrderWrapState,
   ) -> bool {
     let plan = &analysis.plan;
+    let strict = self.options.is_strict_execution_order_enabled();
     let code_splitting_disabled = self.options.code_splitting.is_disabled();
-    // Consumer-local re-export routing is plan-independent: the pre-chunk probe applied it
-    // unconditionally and chunk placement already routed each carrier barrel's leaves per
+    // In strict builds, chunk placement routes each carrier barrel's leaves per
     // consumer. Lowering must therefore materialize the same routes even when no module needs
     // an order wrapper — an unrouted emission would keep the barrel's monolithic interop body
     // while its leaves sit in per-consumer entry chunks, leaving those chunks `require()`ing
@@ -642,7 +654,10 @@ impl GenerateStage<'_> {
       );
     }
     let runtime_helper = self.esm_runtime_helper();
-    let cyclic_modules = synchronous_cycle_modules(&self.link_output.module_table.modules);
+    let mut cyclic_modules = FxHashSet::default();
+    if strict {
+      cyclic_modules = synchronous_cycle_modules(&self.link_output.module_table.modules);
+    }
     let input = OrderLoweringInput {
       plan,
       modules: &self.link_output.module_table.modules,
@@ -655,14 +670,15 @@ impl GenerateStage<'_> {
         .link_output
         .star_reexport_records_by_imported_symbol,
       member_read_star_reexport_paths: &self.link_output.member_read_star_reexport_paths,
+      kept_inlined_constant_reads: &self.link_output.kept_inlined_constant_reads,
       used_symbol_refs_builder,
       cyclic_modules: &cyclic_modules,
       tree_shaking: self.options.treeshake.is_some(),
       code_splitting_disabled,
       runtime_idx: self.link_output.runtime.id(),
     };
-    let consumer_local_plan = consumer_local_reexport_plan(&input, order_state);
-    if plan.is_empty() && consumer_local_plan.is_empty() {
+    let reexport_plan = strict.then(|| consumer_local_reexport_plan(&input, order_state));
+    if plan.is_empty() && reexport_plan.as_ref().is_none_or(ConsumerLocalReexportPlan::is_empty) {
       return self.apply_inert_order_wrap_plan(
         chunk_graph,
         used_symbol_refs_builder,
@@ -673,14 +689,10 @@ impl GenerateStage<'_> {
 
     let mut output =
       OrderLoweringOutput { symbols: &mut self.link_output.symbol_db, state: order_state };
-    lower_order_state(
-      &input,
-      &mut output,
-      runtime_helper,
-      code_splitting_disabled,
-      &consumer_local_plan,
-    );
-    self.populate_consumer_local_namespace_targets(order_state);
+    lower_order_state(&input, &mut output, runtime_helper, reexport_plan.as_ref());
+    if order_state.has_consumer_local_reexport_routes() {
+      self.populate_consumer_local_namespace_targets(order_state);
+    }
     let runtime_idx = self.link_output.runtime.id();
     order_state.compute_runtime_symbol_closure(
       &self.link_output.runtime,
@@ -696,7 +708,7 @@ impl GenerateStage<'_> {
     // facade's load then fires. Restoring is not itself a candidate for the necessity gate: it
     // exists because a chunk can host only one entry's top-level trigger, so an entry merged into
     // another entry's chunk has no trigger at all without its own file.
-    if self.restore_order_wrap_entry_facades(chunk_graph, plan, order_state) {
+    if strict && self.restore_order_wrap_entry_facades(chunk_graph, plan, order_state) {
       // An optimizer-eliminated facade that stays collapsed gains the same exact simulated
       // namespace requirement as a facade collapsed by the creation pass below. Close any late
       // runtime-helper dependencies before runtime placement and final cross-chunk linking.
@@ -723,7 +735,7 @@ impl GenerateStage<'_> {
     self.finalized_module_namespace_ref_usage(chunk_graph, order_state);
     // Collecting the candidates reads only the module graph, so it can run before the edges and
     // spare the query entirely when no entry could need a facade in the first place.
-    let candidates = self.entry_facade_candidates(plan);
+    let candidates = if strict { self.entry_facade_candidates(plan) } else { Vec::new() };
     if !candidates.is_empty() {
       let import_edges =
         self.entry_facade_import_edges(chunk_graph, used_symbol_refs_builder, order_state);
@@ -740,7 +752,11 @@ impl GenerateStage<'_> {
       );
     }
     if fold_runtime_chunk {
-      self.fold_runtime_chunk_after_order_lowering(chunk_graph, order_state);
+      self.fold_runtime_chunk_after_order_lowering(
+        chunk_graph,
+        order_state,
+        used_symbol_refs_builder,
+      );
     }
     chunk_graph.sort_chunk_modules(self.link_output, self.options);
     self.renumber_live_chunks(chunk_graph);
@@ -867,7 +883,14 @@ impl GenerateStage<'_> {
         chunk_graph.module_to_chunk[module_idx].expect("order-wrapped module should have a chunk");
       order_state.assign_order_wrapper_chunk(module_idx, chunk_idx);
     }
-    let carriers = order_state.order_cjs_carrier_keys().collect_vec();
+    // carrier registration feeds symbol deconfliction too. module indices reflect load
+    // completion, so hash-map iteration would assign suffixes in a different order per build.
+    let carriers = order_state
+      .order_cjs_carrier_keys()
+      .sorted_unstable_by_key(|key| {
+        (self.link_output.module_table[key.importer].exec_order(), key.record)
+      })
+      .collect_vec();
     for key in carriers {
       let importee =
         order_state.order_cjs_carrier(key).expect("order CJS carrier should exist").importee;
@@ -1480,14 +1503,15 @@ impl GenerateStage<'_> {
   /// pre-lowering consumer. Restricted to a sole-consumer host — see
   /// [`RuntimeMergeCascade::SingleConsumerOnly`].
   ///
-  /// Esm output only. Under cjs output, `compute_cross_chunk_links` later gives every ESM-exports
-  /// entry chunk — including the zero-module facades minted above — a `__toCommonJS` demand that
-  /// is invisible here, so a fold could hand an entry chunk with no demand at all a brand-new
-  /// require edge into a user chunk. Other formats keep the standalone/evicted layout.
+  /// Esm output only. Other formats, cjs included, keep the standalone/evicted layout. The limit
+  /// was added for a `__toCommonJS` demand that `compute_cross_chunk_links` gave every
+  /// ESM-exports entry chunk under cjs output, invisible here. That demand no longer exists, but
+  /// a fold under cjs output changes runtime placement and needs its own check.
   pub(super) fn fold_runtime_chunk_after_order_lowering(
     &self,
     chunk_graph: &mut ChunkGraph,
     order_state: &OrderWrapState,
+    used_symbol_refs_builder: &UsedSymbolRefsBuilder,
   ) {
     if !matches!(self.options.format, OutputFormat::Esm) {
       return;
@@ -1497,6 +1521,7 @@ impl GenerateStage<'_> {
       chunk_graph,
       Some(&order_consumers),
       RuntimeMergeCascade::SingleConsumerOnly,
+      used_symbol_refs_builder,
     );
   }
 
@@ -1562,8 +1587,7 @@ fn lower_order_state(
   input: &OrderLoweringInput<'_>,
   output: &mut OrderLoweringOutput<'_>,
   runtime_helper: RuntimeHelper,
-  code_splitting_disabled: bool,
-  consumer_local_plan: &ConsumerLocalReexportPlan,
+  consumer_local_plan: Option<&ConsumerLocalReexportPlan>,
 ) {
   for module_idx in
     input.plan.modules().sorted_unstable_by_key(|idx| input.modules[*idx].exec_order())
@@ -1576,6 +1600,11 @@ fn lower_order_state(
     let wrapper_ref = output
       .symbols
       .create_facade_root_symbol_ref(module_idx, &concat_string!("init_", module.repr_name));
+    let runtime_helper = if input.linking[module_idx].uses_esm_async {
+      RuntimeHelper::EsmAsync
+    } else {
+      runtime_helper
+    };
     output.state.insert_order_wrapper(module_idx, wrapper_ref, runtime_helper);
     if order_wrapper_is_reexport_transparent(
       &input.linking[module_idx],
@@ -1586,6 +1615,7 @@ fn lower_order_state(
     }
   }
 
+  let Some(consumer_local_plan) = consumer_local_plan else { return };
   apply_consumer_local_reexport_plan(input, output, runtime_helper, consumer_local_plan);
 
   let reexport_usage = collect_frozen_reexport_usage(input, output.state);
@@ -1595,13 +1625,7 @@ fn lower_order_state(
   // Real lowering runs once per bundle, so it builds its own reverse index here; the fixpoint
   // projector passes the analysis-owned one instead of rebuilding per round.
   let reverse_static_imports = super::order_analysis::reverse_static_import_index(input.modules);
-  populate_order_import_overlays(
-    input,
-    &reexport_usage,
-    output.state,
-    code_splitting_disabled,
-    &reverse_static_imports,
-  );
+  populate_order_import_overlays(input, &reexport_usage, output.state, &reverse_static_imports);
 }
 
 /// Mint the per-record [`OrderImportOverlay`]s for the current plan: a wrapper-referencing overlay
@@ -1618,7 +1642,6 @@ pub(super) fn populate_order_import_overlays(
   input: &OrderLoweringInput<'_>,
   reexport_usage: &FrozenReexportUsage,
   state: &mut OrderWrapState,
-  code_splitting_disabled: bool,
   reverse_static_imports: &oxc_index::IndexVec<ModuleIdx, Vec<ModuleIdx>>,
 ) {
   // Backward closure of the plan over the reverse static-import index: one walk answers every
@@ -1681,7 +1704,7 @@ pub(super) fn populate_order_import_overlays(
           importee.namespace_object_ref,
           input.linking[importee_idx].has_dynamic_exports,
           execution_dependencies.contains(&importee_idx),
-          code_splitting_disabled,
+          input.code_splitting_disabled,
         );
         if let Some(overlay) = &mut overlay
           && let Some(retained_reexport_path) = retained_reexport_path
@@ -1742,6 +1765,8 @@ pub(super) fn collect_frozen_reexport_usage(
     } else {
       input.used_symbol_refs_builder.contains(&imported_as_ref)
         || consumed_facades.contains(&imported_as_ref)
+        // An inlined constant read keeps no binding, but it still runs its declaring module.
+        || input.kept_inlined_constant_reads.contains(&imported_as_ref)
         || input.linking[root.0]
           .referenced_symbols_by_entry_point_chunk
           .iter()

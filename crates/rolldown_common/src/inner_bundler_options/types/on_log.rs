@@ -19,8 +19,13 @@ impl OnLog {
     Self(f)
   }
 
-  pub async fn call(&self, log_level: LogLevel, log: Log) -> anyhow::Result<()> {
-    self.0(log_level, log).await
+  /// Invokes the callback now; the returned future only waits for its result.
+  pub fn call(
+    &self,
+    log_level: LogLevel,
+    log: Log,
+  ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'static>> {
+    self.0(log_level, log)
   }
 }
 
@@ -33,7 +38,7 @@ pub struct LogLocation {
   pub file: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Log {
   pub message: String,
   pub id: Option<String>,
@@ -44,9 +49,31 @@ pub struct Log {
   pub loc: Option<LogLocation>,
   pub pos: Option<u32>,
   pub ids: Option<Vec<String>>,
+  /// A log of a JavaScript plugin that the persistent cache sends again when it reuses a saved
+  /// result: the JSON of the object that reached `onLog`. The JavaScript side passes the parsed
+  /// object to `onLog`, and ignores the other fields.
+  pub js_log_json: Option<String>,
 }
 
 impl Log {
+  pub fn from_rendered(warning: &BuildDiagnostic, rendered: RenderedDiagnostic) -> Self {
+    LogWithoutPlugin::from_rendered(warning, rendered).into_log(warning.plugin())
+  }
+}
+
+#[derive(Debug, Default)]
+pub struct LogWithoutPlugin {
+  pub message: String,
+  pub id: Option<String>,
+  pub code: Option<String>,
+  pub exporter: Option<String>,
+  pub binding: Option<String>,
+  pub loc: Option<LogLocation>,
+  pub pos: Option<u32>,
+  pub ids: Option<Vec<String>>,
+}
+
+impl LogWithoutPlugin {
   pub fn from_rendered(warning: &BuildDiagnostic, rendered: RenderedDiagnostic) -> Self {
     #[expect(
       clippy::cast_possible_truncation,
@@ -71,27 +98,12 @@ impl Log {
       binding: warning.binding(),
       code: Some(warning.kind().to_string()),
       message: rendered.message,
-      plugin: warning.plugin(),
       loc,
       pos,
       ids: warning.ids(),
     }
   }
-}
 
-#[derive(Debug, Default)]
-pub struct LogWithoutPlugin {
-  pub message: String,
-  pub id: Option<String>,
-  pub code: Option<String>,
-  pub exporter: Option<String>,
-  pub binding: Option<String>,
-  pub loc: Option<LogLocation>,
-  pub pos: Option<u32>,
-  pub ids: Option<Vec<String>>,
-}
-
-impl LogWithoutPlugin {
   pub fn into_log(self, plugin_name: Option<String>) -> Log {
     Log {
       message: self.message,
@@ -103,6 +115,7 @@ impl LogWithoutPlugin {
       loc: self.loc,
       pos: self.pos,
       ids: self.ids,
+      js_log_json: None,
     }
   }
 }

@@ -1,0 +1,31 @@
+---
+source: crates/rolldown_testing/src/integration_test.rs
+---
+# Assets
+
+## a.js
+
+```js
+// HIDDEN [\0rolldown/runtime.js]
+// b.js
+function init_b() {
+	return (init_b = __esmAsync((() => {
+		(globalThis.tlaOrder ??= []).push("b");
+	}), () => init_a()))();
+}
+// c.js
+function init_c() {
+	return (init_c = __esmAsync((async () => {
+		await 0;
+		(globalThis.tlaOrder ??= []).push("c");
+	})))();
+}
+// a.js
+function init_a() {
+	return (init_a = __esmAsync((() => {
+		(globalThis.tlaOrder ??= []).push("a");
+	}), () => (init_b(), init_c())))();
+}
+await init_a();
+
+```

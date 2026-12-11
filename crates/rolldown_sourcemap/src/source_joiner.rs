@@ -15,6 +15,10 @@ pub struct SourceJoiner<'source> {
 }
 
 impl<'source> SourceJoiner<'source> {
+  pub fn with_capacity(capacity: usize) -> Self {
+    Self { inner: Vec::with_capacity(capacity), ..Self::default() }
+  }
+
   pub fn append_source<T: Source + Send + 'source>(&mut self, source: T) {
     if let Some(sourcemap) = source.sourcemap() {
       self.accumulate_sourcemap_data_size(sourcemap);
@@ -80,14 +84,17 @@ impl<'source> SourceJoiner<'source> {
     } else {
       // Without a sourcemap there is no line offset to maintain. Avoid scanning
       // every source for newlines on this common path.
-      for (index, source) in self.prepend_source.iter().chain(self.inner.iter()).enumerate() {
+      for (index, source) in self.prepend_source.drain(..).chain(self.inner.drain(..)).enumerate() {
         ret_source.push_str(source.content());
         if index < sources_len - 1 {
           ret_source.push('\n');
         }
       }
     }
-    (ret_source, sourcemap_builder.map(|builder| builder.into_owned_sourcemap().into_inner()))
+    let out_map = sourcemap_builder.map(|builder| builder.into_owned_sourcemap().into_inner());
+    self.prepend_source = Vec::new();
+    self.inner = Vec::new();
+    (ret_source, out_map)
   }
 
   fn accumulate_sourcemap_data_size(&mut self, hint: &SourceMap) {
@@ -166,7 +173,7 @@ fn test_concat_mixed_owned_and_borrowed_sourcemaps() {
       None,
       vec![],
       None,
-      vec![Cow::Owned(filename.to_string())],
+      vec![Some(Cow::Owned(filename.to_string()))],
       vec![Some(Cow::Owned(source_content.to_string()))],
       vec![Token::new(0, 0, 0, 0, Some(0), None)].into_boxed_slice(),
       None,
@@ -188,7 +195,7 @@ fn test_concat_mixed_owned_and_borrowed_sourcemaps() {
   let map = map.expect("both input sourcemaps should be preserved");
 
   assert_eq!(content, "borrowed();\nowned();");
-  assert_eq!(map.get_sources().collect::<Vec<_>>(), ["borrowed.js", "owned.js"]);
+  assert_eq!(map.get_sources().collect::<Vec<_>>(), [Some("borrowed.js"), Some("owned.js")]);
   assert_eq!(map.get_source_content(0), Some("borrowed source"));
   assert_eq!(map.get_source_content(1), Some("owned source"));
   assert_eq!(map.get_token(0).and_then(|token| token.get_source_id()), Some(0));

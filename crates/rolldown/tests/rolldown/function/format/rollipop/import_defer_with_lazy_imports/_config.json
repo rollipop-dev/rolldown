@@ -1,0 +1,11 @@
+{
+  "config": {
+    "format": "rollipop",
+    "lazyImports": true,
+    "experimental": {
+      "importDefer": true
+    }
+  },
+  "expectError": true,
+  "expectExecuted": false
+}

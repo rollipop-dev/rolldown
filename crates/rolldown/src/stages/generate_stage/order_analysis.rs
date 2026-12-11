@@ -4,9 +4,8 @@ use itertools::Itertools;
 use oxc_index::{IndexVec, index_vec};
 use petgraph::prelude::DiGraphMap;
 use rolldown_common::{
-  ChunkIdx, ConcatenateWrappedModuleKind, EcmaViewMeta, ExportsKind, ImportKind, ImportRecordIdx,
-  ImportRecordMeta, Module, ModuleIdx, NormalModule, SymbolOrMemberExprRef, SymbolRef,
-  UsedSymbolRefsBuilder, WrapKind,
+  ChunkIdx, EcmaViewMeta, ExportsKind, ImportKind, ImportRecordIdx, ImportRecordMeta, Module,
+  ModuleIdx, NormalModule, SymbolOrMemberExprRef, SymbolRef, UsedSymbolRefsBuilder, WrapKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -52,7 +51,7 @@ pub(super) struct OrderWrapPlan {
 }
 
 impl OrderWrapPlan {
-  fn insert(&mut self, module_idx: ModuleIdx) -> bool {
+  pub(super) fn insert(&mut self, module_idx: ModuleIdx) -> bool {
     self.modules.insert(module_idx)
   }
 
@@ -144,7 +143,7 @@ impl GenerateStage<'_> {
         continue;
       };
 
-      let expected_order = self.expected_order_for_root(root);
+      let expected_order = self.expected_order_for_root(root, true);
       let (actual_order, trigger_hosts) =
         self.actual_order_for_root(root, root_chunk, chunk_graph, &import_edges);
       let mut at_risk = self.at_risk_modules(&expected_order, &actual_order, &trigger_hosts);
@@ -468,15 +467,10 @@ impl GenerateStage<'_> {
         //   any probe is built — and a wrapped (or interop `WrapKind::Esm`) importer's non-routed records
         //   are never nested (`record_owns_reexport_init`). Consumer-local records create no overlay,
         //   so for a live importer this combination is
-        //   unreachable. Assert it so the unproven corner (a concatenated-inner importer — a
-        //   dormant feature on this branch) trips loudly instead of silently dropping an edge.
+        //   unreachable. Assert it instead of silently dropping an edge.
         debug_assert!(
           !overlay.retained_reexport_path.is_empty()
-            || !self.link_output.metas[module.idx].is_included
-            || !matches!(
-              self.link_output.metas[module.idx].concatenated_wrapped_module_kind,
-              ConcatenateWrappedModuleKind::None
-            ),
+            || !self.link_output.metas[module.idx].is_included,
           "an included importer's nested re-export record carries a wrapper-referencing order \
            overlay with no retained path; the plan closure should have wrapped the importer first",
         );
@@ -712,6 +706,7 @@ impl GenerateStage<'_> {
         .link_output
         .star_reexport_records_by_imported_symbol,
       member_read_star_reexport_paths: &self.link_output.member_read_star_reexport_paths,
+      kept_inlined_constant_reads: &self.link_output.kept_inlined_constant_reads,
       used_symbol_refs_builder,
       cyclic_modules: &cyclic_modules,
       tree_shaking: self.options.treeshake.is_some(),
@@ -750,7 +745,6 @@ impl GenerateStage<'_> {
       &input,
       &reexport_usage,
       &mut probe_state,
-      self.options.code_splitting.is_disabled(),
       reverse_static_imports,
     );
     probe_state
@@ -765,7 +759,7 @@ impl GenerateStage<'_> {
       if !self.link_output.metas[root].is_included {
         continue;
       }
-      for module_idx in self.expected_order_for_root_with_states(root, &mut states) {
+      for module_idx in self.expected_order_for_root_with_states(root, &mut states, true) {
         if self.is_order_wrap_eligible(module_idx) {
           plan.insert(module_idx);
         }
@@ -774,15 +768,20 @@ impl GenerateStage<'_> {
     OrderAnalysis { plan }
   }
 
-  fn expected_order_for_root(&self, root: ModuleIdx) -> Vec<ModuleIdx> {
+  pub(super) fn expected_order_for_root(
+    &self,
+    root: ModuleIdx,
+    include_deferred: bool,
+  ) -> Vec<ModuleIdx> {
     let mut states = index_vec![VisitState::Unvisited; self.link_output.module_table.modules.len()];
-    self.expected_order_for_root_with_states(root, &mut states)
+    self.expected_order_for_root_with_states(root, &mut states, include_deferred)
   }
 
   fn expected_order_for_root_with_states(
     &self,
     root: ModuleIdx,
     states: &mut IndexVec<ModuleIdx, VisitState>,
+    include_deferred: bool,
   ) -> Vec<ModuleIdx> {
     let mut order = Vec::new();
 
@@ -806,7 +805,7 @@ impl GenerateStage<'_> {
         let rec = &module.import_records[rec_idx];
         *next_import_idx += 1;
 
-        if rec.kind != ImportKind::Import {
+        if rec.kind != ImportKind::Import || (!include_deferred && rec.is_defer_phase()) {
           continue;
         }
         let Some(importee_idx) = rec.resolved_module else { continue };
@@ -1253,7 +1252,7 @@ impl GenerateStage<'_> {
     )
   }
 
-  fn is_order_wrap_eligible(&self, module_idx: ModuleIdx) -> bool {
+  pub(super) fn is_order_wrap_eligible(&self, module_idx: ModuleIdx) -> bool {
     if module_idx == self.link_output.runtime.id() {
       return false;
     }

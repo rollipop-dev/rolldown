@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import type { OutputChunk, OutputOptions, RolldownOutput } from '@rollipop/rolldown';
+import { join, resolve } from 'node:path';
+import type { OutputChunk, OutputOptions, Plugin, RolldownOutput } from '@rollipop/rolldown';
 import { rolldown } from '@rollipop/rolldown';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, onTestFinished, test } from 'vitest';
 import { virtualPlugin } from '../src/inline-common-chunks/harness';
 import { getOutputAsset, getOutputChunk } from '../src/utils';
 
@@ -191,5 +192,152 @@ describe('chunkImportMap', () => {
       }
     }
     expect(aliases[1]).toEqual(aliases[0]);
+  });
+  test('aliases do not depend on the folder the build runs from', async () => {
+    const build = async (cwd: string) => {
+      const files = Object.fromEntries(
+        Object.entries(fixture()).map(([id, code]) => [join(cwd, id), code]),
+      );
+      const plugin: Plugin = {
+        name: 'folder',
+        resolveId: (id) => (join(cwd, id) in files ? join(cwd, id) : undefined),
+        load: (id) => files[id],
+      };
+      const bundle = await rolldown({
+        input,
+        cwd,
+        preserveEntrySignatures: false,
+        experimental: { chunkImportMap: true },
+        plugins: [plugin],
+      });
+      onTestFinished(() => bundle.close());
+      return bundle.generate(options(false, { entryFileNames: '[name]-[hash].js' }));
+    };
+    const fileNames = (output: RolldownOutput) =>
+      getOutputChunk(output)
+        .map((chunk) => chunk.fileName)
+        .sort();
+    const a = await build(resolve('/project-a'));
+    const b = await build(resolve('/nested/project-b'));
+    expect(Object.keys(importMap(a))).toHaveLength(getOutputChunk(a).length);
+    expect(importMap(b)).toEqual(importMap(a));
+    expect(fileNames(b)).toEqual(fileNames(a));
+  });
+
+  test.each(['entry', 'common'])(
+    'path and non-path module IDs have distinct %s aliases',
+    async (kind) => {
+      const cwd = resolve('/project');
+      const members = ['a/shared.js', 'b/shared.js'].flatMap((id) => [id, join(cwd, id)]);
+      const entries = members.map((_, index) => join(cwd, `e${index}.js`));
+      const files: Record<string, string> = {};
+      for (const [index, id] of members.entries()) {
+        files[id] = `export const value = () => '${index}';`;
+        files[entries[index]] = `
+          import { value as left } from ${JSON.stringify(id)};
+          import { value as right } from ${JSON.stringify(members[(index + 1) % members.length])};
+          globalThis.log(left() + right());
+        `;
+      }
+      const bundle = await rolldown({
+        cwd,
+        input: kind === 'entry' ? [...entries, ...members] : entries,
+        preserveEntrySignatures: false,
+        experimental: { chunkImportMap: true },
+        plugins: [virtualPlugin(files)],
+      });
+      onTestFinished(() => bundle.close());
+      const output = await bundle.generate(options(false, { entryFileNames: '[name]-[hash].js' }));
+      expect(Object.keys(importMap(output))).toHaveLength(getOutputChunk(output).length);
+      for (let index = 0; index < members.length; index++) {
+        expect(execute(output, `e${index}`)).toEqual([`${index}${(index + 1) % members.length}`]);
+      }
+    },
+  );
+});
+
+describe('chunkImportMap.include', () => {
+  type Include = string | RegExp | (string | RegExp)[];
+
+  // `main` imports `editor` dynamically. `editor` imports `common`, which imports `vendor`.
+  function modules({ vendor = 'V', common = 'C' } = {}) {
+    return {
+      './main.js': `globalThis.open = () => import('./editor.js');`,
+      './editor.js': `import { common } from './common.js'; export const editor = () => common();`,
+      './common.js': `import { vendor } from './vendor.js'; export const common = () => vendor() + '${common}';`,
+      './vendor.js': `export const vendor = () => '${vendor}';`,
+    };
+  }
+
+  async function build(files: Record<string, string>, include: Include, plugins: Plugin[] = []) {
+    const bundle = await rolldown({
+      input: { main: './main.js' },
+      experimental: { chunkImportMap: { include } },
+      plugins: [virtualPlugin(files), ...plugins],
+    });
+    onTestFinished(() => bundle.close());
+    return bundle.generate({
+      entryFileNames: '[name]-[hash].js',
+      chunkFileNames: '[name]-[hash].js',
+      codeSplitting: {
+        includeDependenciesRecursively: false,
+        groups: ['common', 'vendor'].map((name) => ({ name, test: new RegExp(name) })),
+      },
+    });
+  }
+
+  const chunk = (output: RolldownOutput, name: string) =>
+    getOutputChunk(output).find((chunk) => chunk.name === name)!;
+
+  const stableName = (output: RolldownOutput, name: string) =>
+    alias(output, chunk(output, name)).slice(1);
+
+  const renamed = (a: RolldownOutput, b: RolldownOutput) =>
+    getOutputChunk(a)
+      .map((chunk) => chunk.name)
+      .filter((name) => chunk(a, name).fileName !== chunk(b, name).fileName)
+      .sort();
+
+  test.each<[string, Include]>([
+    ['a string', 'common'],
+    ['a regex', /^comm/],
+    // a string has to equal the chunk name, so `edit` does not match `editor`
+    ['an array', ['edit', /^common$/]],
+  ])('maps only the chunks matched by %s', async (_, include) => {
+    const output = await build(modules(), include);
+    expect(Object.values(importMap(output))).toEqual([`/${chunk(output, 'common').fileName}`]);
+    expect(chunk(output, 'editor').code).toContain(`"./${stableName(output, 'common')}"`);
+    expect(chunk(output, 'common').code).toContain(`"./${chunk(output, 'vendor').fileName}"`);
+  });
+
+  test('a chunk is renamed only when its content changes', async () => {
+    const base = await build(modules(), 'common');
+    expect(renamed(base, await build(modules({ common: 'C2' }), 'common'))).toEqual(['common']);
+    // `editor` only holds the stable name of `common`, so `editor` and `main` keep their names.
+    expect(renamed(base, await build(modules({ vendor: 'V2' }), 'common'))).toEqual([
+      'common',
+      'vendor',
+    ]);
+  });
+
+  // Vite lists the files that a dynamic import loads in the importer this way.
+  test('a file name written in `renderChunk` is covered by the hash', async () => {
+    const listChunks: Plugin = {
+      name: 'list-chunks',
+      renderChunk(code, chunk, _options, { chunks }) {
+        if (chunk.name !== 'main') return null;
+        const files = Object.keys(chunks).filter((file) => file !== chunk.fileName);
+        return { code: `${code}\nglobalThis.files = ${JSON.stringify(files)};`, map: null };
+      },
+    };
+    const base = await build(modules(), 'common', [listChunks]);
+    const main = chunk(base, 'main').code;
+    expect(main).toContain(`"${stableName(base, 'common')}"`);
+    expect(main).toContain(`"${chunk(base, 'vendor').fileName}"`);
+
+    const edit = async (edit: Parameters<typeof modules>[0]) =>
+      renamed(base, await build(modules(edit), 'common', [listChunks]));
+    expect(await edit({ common: 'C2' })).toEqual(['common']);
+    expect(await edit({ vendor: 'V2' })).toEqual(['common', 'main', 'vendor']);
   });
 });

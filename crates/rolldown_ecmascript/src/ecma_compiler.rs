@@ -8,7 +8,7 @@ use oxc::{
     builder::AstBuilder,
   },
   codegen::{Codegen, CodegenOptions, CodegenReturn, CommentOptions, LegalComment},
-  minifier::{Minifier, MinifierOptions},
+  minifier::{ManglePropertyCache, Minifier, MinifierOptions},
   parser::{ParseOptions, Parser},
   span::{SPAN, SourceType},
 };
@@ -19,12 +19,19 @@ use crate::ecma_ast::{
   EcmaAst,
   program_cell::{ProgramCell, ProgramCellDependent, ProgramCellOwner},
 };
+// Many module ASTs stay alive together until code generation. Size the first arena
+// chunk for small inputs and leave room for Oxc's footer in a 16 KiB allocation.
+// The arena grows normally if the AST needs more space.
+fn allocator_for_source(source: &str) -> Allocator {
+  Allocator::with_capacity(source.len().saturating_mul(8).clamp(128, 16 * 1024 - 128))
+}
+
 pub struct EcmaCompiler;
 
 impl EcmaCompiler {
   pub fn parse(id: &str, source: impl Into<ArcStr>, ty: SourceType) -> BuildResult<EcmaAst> {
     let source: ArcStr = source.into();
-    let allocator = oxc::allocator::Allocator::default();
+    let allocator = allocator_for_source(&source);
     let inner =
       ProgramCell::try_new(ProgramCellOwner { source: source.clone(), allocator }, |owner| {
         let parser = Parser::new(&owner.allocator, &owner.source, ty).with_options(ParseOptions {
@@ -54,7 +61,7 @@ impl EcmaCompiler {
     ty: SourceType,
   ) -> BuildResult<EcmaAst> {
     let source: ArcStr = source.into();
-    let allocator = oxc::allocator::Allocator::default();
+    let allocator = allocator_for_source(&source);
     let inner =
       ProgramCell::try_new(ProgramCellOwner { source: source.clone(), allocator }, |owner| {
         let builder = AstBuilder::new(&owner.allocator);
@@ -88,6 +95,12 @@ impl EcmaCompiler {
   }
 
   pub fn print_with(ast: &EcmaAst, options: PrintOptions) -> CodegenReturn<'_> {
+    Self::print_program_with(ast.program.program(), options)
+  }
+
+  /// `print_with` for a program that is not the program of an `EcmaAst`, for example a part of
+  /// one.
+  pub fn print_program_with<'a>(program: &Program<'a>, options: PrintOptions) -> CodegenReturn<'a> {
     let legal = if options.comments.legal { LegalComment::Inline } else { LegalComment::None };
     Codegen::new()
       .with_options(CodegenOptions {
@@ -102,12 +115,13 @@ impl EcmaCompiler {
         source_map_path: options.sourcemap.then(|| PathBuf::from(options.filename)),
         ..CodegenOptions::default()
       })
-      .build(ast.program())
+      .build(program)
   }
 
   /// The returned map borrows `source_text` (its `sourcesContent` and token names are slices
   /// of it) — callers that keep it beyond the borrow must `into_owned` it; callers that only
   /// feed it to `collapse_sourcemaps` can use it as-is and skip that copy.
+  /// The property-mangle cache is present when property mangling ran.
   #[expect(clippy::too_many_arguments)]
   pub fn dce_or_minify<'a>(
     allocator: &'a Allocator,
@@ -118,7 +132,7 @@ impl EcmaCompiler {
     compress: bool,
     minify_options: MinifierOptions,
     codegen_options: CodegenOptions,
-  ) -> BuildResult<(String, Option<SourceMap<'a>>)> {
+  ) -> BuildResult<(String, Option<SourceMap<'a>>, Option<ManglePropertyCache>)> {
     let ret = Parser::new(allocator, source_text, source_type)
       .with_options(ParseOptions { preserve_parens: false, ..ParseOptions::default() })
       .parse();
@@ -141,6 +155,11 @@ impl EcmaCompiler {
     } else {
       minifier.dce(allocator, &mut program)
     };
+    if codegen_options.comments.jsdoc && codegen_options.comments.legal == LegalComment::None {
+      // Oxc can retain legal JSDoc via the JSDoc printer even when legal comments are disabled.
+      program.comments.retain(|comment| !comment.is_legal());
+    }
+    let property_mangle_cache = ret.property_mangle_cache;
     let ret = Codegen::new()
       .with_options(CodegenOptions {
         source_map_path: enable_sourcemap.then(|| PathBuf::from(filename)),
@@ -149,7 +168,7 @@ impl EcmaCompiler {
       .with_scoping(ret.scoping)
       .with_private_member_mappings(ret.class_private_mappings)
       .build(&program);
-    Ok((ret.code, ret.map))
+    Ok((ret.code, ret.map, property_mangle_cache))
   }
 }
 

@@ -13,7 +13,6 @@ function locate(code: string, text: string) {
 }
 
 export default defineTest({
-  skip: true,
   config: {
     input: 'main.js',
     output: {

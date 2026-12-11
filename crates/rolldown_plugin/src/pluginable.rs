@@ -10,10 +10,10 @@ pub use crate::plugin::{
   HookTransformReturn,
 };
 use crate::{
-  HookAddonArgs, HookBuildEndArgs, HookBuildStartArgs, HookCloseBundleArgs, HookGenerateBundleArgs,
-  HookInjectionOutputReturn, HookLoadArgs, HookRenderChunkArgs, HookRenderStartArgs,
-  HookResolveFileUrlArgs, HookResolveIdArgs, HookTransformArgs, HookUsage, Plugin, PluginHookMeta,
-  SharedLoadPluginContext, SharedTransformPluginContext,
+  HookAddonArgs, HookBuildEndArgs, HookBuildStartArgs, HookCloseBundleArgs, HookFilterArgs,
+  HookGenerateBundleArgs, HookInjectionOutputReturn, HookLoadArgs, HookRenderChunkArgs,
+  HookRenderStartArgs, HookResolveFileUrlArgs, HookResolveIdArgs, HookTransformArgs, HookUsage,
+  Plugin, PluginHookMeta, SharedLoadPluginContext, SharedTransformPluginContext,
   types::{
     hook_hot_update_args::HookHotUpdateArgs, hook_render_error::HookRenderErrorArgs,
     hook_transform_ast_args::HookTransformAstArgs, hook_write_bundle_args::HookWriteBundleArgs,
@@ -114,7 +114,9 @@ macro_rules! define_hooks {
 pub struct Pluginable {
   plugin: Box<ErasedPlugin>,
   name: fn(&ErasedPlugin) -> Cow<'static, str>,
+  hook_filter_matches: fn(&ErasedPlugin, &PluginContext, HookFilterArgs<'_>) -> bool,
   hook_usage: HookUsage,
+  is_js: bool,
   hooks: PluginHooks,
 }
 
@@ -357,7 +359,15 @@ impl Pluginable {
   pub fn new<T: Plugin>(plugin: T) -> Self {
     let hook_usage = Plugin::register_hook_usage(&plugin);
     let hooks = PluginHooks::new::<T>(hook_usage);
-    Self { plugin: Box::new(plugin), name: name::<T>, hook_usage, hooks }
+    let is_js = Plugin::is_js(&plugin);
+    Self {
+      plugin: Box::new(plugin),
+      name: name::<T>,
+      hook_filter_matches: hook_filter_matches::<T>,
+      hook_usage,
+      is_js,
+      hooks,
+    }
   }
 
   #[inline]
@@ -369,8 +379,16 @@ impl Pluginable {
     (self.name)(self.plugin.as_ref())
   }
 
+  pub fn call_hook_filter_matches(&self, ctx: &PluginContext, args: HookFilterArgs<'_>) -> bool {
+    (self.hook_filter_matches)(self.plugin.as_ref(), ctx, args)
+  }
+
   pub fn call_hook_usage(&self) -> HookUsage {
     self.hook_usage
+  }
+
+  pub fn is_js(&self) -> bool {
+    self.is_js
   }
 }
 
@@ -390,6 +408,14 @@ fn plugin_ref<T: Plugin>(plugin: &ErasedPlugin) -> &T {
 
 fn name<T: Plugin>(plugin: &ErasedPlugin) -> Cow<'static, str> {
   Plugin::name(plugin_ref::<T>(plugin))
+}
+
+fn hook_filter_matches<T: Plugin>(
+  plugin: &ErasedPlugin,
+  ctx: &PluginContext,
+  args: HookFilterArgs<'_>,
+) -> bool {
+  Plugin::hook_filter_matches(plugin_ref::<T>(plugin), ctx, args)
 }
 
 fn default_meta(_plugin: &ErasedPlugin) -> Option<PluginHookMeta> {

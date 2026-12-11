@@ -2,6 +2,8 @@ import type {
   JsxOptions as OxcJsxOptions,
   ReactRefreshOptions as OxcReactRefreshOptions,
   TransformOptions as OxcTransformOptions,
+  PluginsOptions,
+  TypeScriptOptions,
 } from '../binding.cjs';
 import type { StringOrRegExp } from '../types/utils';
 
@@ -27,8 +29,29 @@ interface JsxOptions extends Omit<OxcJsxOptions, 'refresh'> {
 
 export interface TransformOptions extends Omit<
   OxcTransformOptions,
-  'sourceType' | 'lang' | 'cwd' | 'sourcemap' | 'define' | 'inject' | 'jsx'
+  | 'sourceType'
+  | 'lang'
+  | 'cwd'
+  | 'sourcemap'
+  | 'define'
+  | 'inject'
+  | 'jsx'
+  | 'typescript'
+  | 'plugins'
 > {
+  /**
+   * Configure how TypeScript is transformed.
+   *
+   * `typescript.declaration` is evaluated before all transforms.
+   *
+   * @see {@link https://oxc.rs/docs/guide/usage/transformer/typescript}
+   */
+  typescript?: Omit<TypeScriptOptions, 'optimizeConstEnums' | 'optimizeEnums'>;
+  /**
+   * Third-party plugins to use.
+   * @see {@link https://oxc.rs/docs/guide/usage/transformer/plugins}
+   */
+  plugins?: Omit<PluginsOptions, 'taggedTemplateEscape'>;
   /**
    * Replace global variables or [property accessors](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Property_accessors) with the provided values.
    *

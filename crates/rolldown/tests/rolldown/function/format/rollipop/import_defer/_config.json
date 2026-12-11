@@ -1,0 +1,14 @@
+{
+  "config": {
+    "format": "rollipop",
+    "minify": false,
+    "codeSplitting": false,
+    "experimental": {
+      "importDefer": true
+    }
+  },
+  "configVariants": [
+    { "minify": true, "_configName": "minified" },
+    { "profilerNames": true, "_configName": "profiler-names" }
+  ]
+}

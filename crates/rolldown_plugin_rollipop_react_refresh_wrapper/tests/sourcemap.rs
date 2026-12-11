@@ -6,10 +6,11 @@ use std::{
 };
 
 use arcstr::ArcStr;
-use rolldown_common::{ModuleIdx, ModuleType, RUNTIME_MODULE_KEY, SourcemapChainElement};
+use rolldown_common::{
+  ImportAttributes, ModuleIdx, ModuleType, RUNTIME_MODULE_KEY, SourcemapChainElement,
+};
 use rolldown_plugin::{
-  HookTransformArgs, HookTransformOutputMap, Plugin, PluginContext, PluginIdx,
-  TransformPluginContext,
+  HookTransformArgs, HookTransformOutputMap, Plugin, PluginContext, TransformPluginContext,
 };
 use rolldown_plugin_rollipop_react_refresh_wrapper::{
   RollipopReactRefreshWrapperPlugin, RollipopReactRefreshWrapperPluginOptions,
@@ -72,11 +73,17 @@ export default HomeScreen;
     input.clone(),
     ArcStr::from(id),
     ModuleIdx::new(0),
-    PluginIdx::new(0),
-    None,
+    false,
   ));
   let module_type = ModuleType::Tsx;
-  let args = HookTransformArgs { id, code: &input, module_type: &module_type };
+  let attributes = ImportAttributes::default();
+  let args = HookTransformArgs {
+    id,
+    raw_id: id,
+    attributes: &attributes,
+    code: &input,
+    module_type: &module_type,
+  };
 
   let output = block_on(plugin.transform(ctx, &args)).unwrap().expect("plugin should transform");
   let code = output.code.expect("plugin should return code");
@@ -117,11 +124,17 @@ export default HomeScreen;
     input.clone(),
     ArcStr::from(id),
     ModuleIdx::new(0),
-    PluginIdx::new(0),
-    None,
+    false,
   ));
   let module_type = ModuleType::Jsx;
-  let args = HookTransformArgs { id, code: &input, module_type: &module_type };
+  let attributes = ImportAttributes::default();
+  let args = HookTransformArgs {
+    id,
+    raw_id: id,
+    attributes: &attributes,
+    code: &input,
+    module_type: &module_type,
+  };
 
   let output = block_on(plugin.transform(ctx, &args)).unwrap().expect("plugin should transform");
   let code = output.code.expect("plugin should return code");
@@ -156,11 +169,17 @@ $RefreshReg$(_c, 'HomeScreen');
     input.clone(),
     ArcStr::from(id),
     ModuleIdx::new(0),
-    PluginIdx::new(0),
-    None,
+    false,
   ));
   let module_type = ModuleType::Js;
-  let args = HookTransformArgs { id, code: &input, module_type: &module_type };
+  let attributes = ImportAttributes::default();
+  let args = HookTransformArgs {
+    id,
+    raw_id: id,
+    attributes: &attributes,
+    code: &input,
+    module_type: &module_type,
+  };
 
   let output = block_on(plugin.transform(ctx, &args)).unwrap().expect("plugin should transform");
   let code = output.code.expect("plugin should return code");
@@ -195,11 +214,17 @@ export default HomeScreen;
     input.clone(),
     ArcStr::from(id),
     ModuleIdx::new(0),
-    PluginIdx::new(0),
-    None,
+    false,
   ));
   let module_type = ModuleType::Js;
-  let args = HookTransformArgs { id, code: &input, module_type: &module_type };
+  let attributes = ImportAttributes::default();
+  let args = HookTransformArgs {
+    id,
+    raw_id: id,
+    attributes: &attributes,
+    code: &input,
+    module_type: &module_type,
+  };
 
   let output = block_on(plugin.transform(ctx, &args)).unwrap().expect("plugin should transform");
   let code = output.code.expect("plugin should return code");
@@ -231,11 +256,17 @@ export const value = 1;
     input.clone(),
     ArcStr::from(id),
     ModuleIdx::new(0),
-    PluginIdx::new(0),
-    None,
+    false,
   ));
   let module_type = ModuleType::Js;
-  let args = HookTransformArgs { id, code: &input, module_type: &module_type };
+  let attributes = ImportAttributes::default();
+  let args = HookTransformArgs {
+    id,
+    raw_id: id,
+    attributes: &attributes,
+    code: &input,
+    module_type: &module_type,
+  };
 
   let output = block_on(plugin.transform(ctx, &args)).unwrap().expect("plugin should transform");
   let code = output.code.expect("plugin should return code");
@@ -271,11 +302,17 @@ class HomeScreen extends React.Component {
     input.clone(),
     ArcStr::from(id),
     ModuleIdx::new(0),
-    PluginIdx::new(0),
-    None,
+    false,
   ));
   let module_type = ModuleType::Js;
-  let args = HookTransformArgs { id, code: &input, module_type: &module_type };
+  let attributes = ImportAttributes::default();
+  let args = HookTransformArgs {
+    id,
+    raw_id: id,
+    attributes: &attributes,
+    code: &input,
+    module_type: &module_type,
+  };
 
   let output = block_on(plugin.transform(ctx, &args)).unwrap().expect("plugin should transform");
   let code = output.code.expect("plugin should return code");
@@ -303,11 +340,17 @@ fn skips_modules_excluded_by_filter() {
     input.clone(),
     ArcStr::from(id),
     ModuleIdx::new(0),
-    PluginIdx::new(0),
-    None,
+    false,
   ));
   let module_type = ModuleType::Js;
-  let args = HookTransformArgs { id, code: &input, module_type: &module_type };
+  let attributes = ImportAttributes::default();
+  let args = HookTransformArgs {
+    id,
+    raw_id: id,
+    attributes: &attributes,
+    code: &input,
+    module_type: &module_type,
+  };
 
   let output = block_on(plugin.transform(ctx, &args)).unwrap();
   assert!(output.is_none());
@@ -331,11 +374,17 @@ fn skips_internal_runtime_module_even_when_included() {
       input.clone(),
       ArcStr::from(id.as_str()),
       ModuleIdx::new(0),
-      PluginIdx::new(0),
-      None,
+      false,
     ));
     let module_type = ModuleType::Js;
-    let args = HookTransformArgs { id: id.as_str(), code: &input, module_type: &module_type };
+    let attributes = ImportAttributes::default();
+    let args = HookTransformArgs {
+      id: id.as_str(),
+      raw_id: id.as_str(),
+      attributes: &attributes,
+      code: &input,
+      module_type: &module_type,
+    };
 
     let output = block_on(plugin.transform(ctx, &args)).unwrap();
     assert!(output.is_none());

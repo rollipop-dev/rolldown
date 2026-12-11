@@ -92,7 +92,8 @@ pub fn record_is_init_obligation(
   rec_idx: ImportRecordIdx,
   stmt_is_included: bool,
 ) -> bool {
-  if rec.kind != ImportKind::Import {
+  // A deferred import evaluates nothing at its statement. A deferred access calls the init.
+  if rec.kind != ImportKind::Import || rec.is_defer_phase() {
     return false;
   }
   if order_state.is_consumer_local_reexport_record(importer.idx, rec_idx) {
@@ -190,11 +191,10 @@ pub struct EntryReexportedWrapperInit {
 /// about the code rather than two enumerations kept in sync by hand.
 ///
 /// Same-chunk owners are deliberately kept: an unwrapped barrel gets no excluded-statement init
-/// metadata at all, so a fully tree-shaken same-chunk chain has no other call site. The one shape
-/// where same-chunk owners are always covered — an entry wrapped by propagation, whose whole
-/// static graph is wrapped with it — is filtered at its call site instead.
+/// metadata at all, so a fully tree-shaken same-chunk chain has no other call site. Wrapped entries
+/// initialize their static graph through their own wrapper in source order, across chunks too.
 ///
-/// Results are in module execution order (dependencies before dependents). Both emission callers
+/// Results follow the link-time module execution order. Both emission callers
 /// gate on `!is_strict_execution_order_enabled()`: strict execution order routes entry
 /// initialization through order-wrap lowering instead.
 pub fn collect_entry_reexported_wrapper_inits(
@@ -205,6 +205,13 @@ pub fn collect_entry_reexported_wrapper_inits(
   symbol_db: &SymbolRefDb,
   canonical_names: Option<&FxHashMap<SymbolRef, CompactStr>>,
 ) -> Vec<EntryReexportedWrapperInit> {
+  // Running export owners before the entry's own wrapper can enter a dependency cycle through
+  // the wrong module and observe an uninitialized binding (issue #11231). Wrap propagation and
+  // the wrapper's import calls already initialize those owners in the entry's source order.
+  // See internal-docs/linking/module-execution-order/implementation.md.
+  if !entry_meta.wrap_kind().is_none() {
+    return vec![];
+  }
   // Filter before sorting: entries whose exports resolve to no wrapped module at all — the
   // overwhelmingly common case — should not pay for sorting their whole export map (a dep
   // optimizer barrel entry can have thousands of exports).
@@ -221,8 +228,8 @@ pub fn collect_entry_reexported_wrapper_inits(
       }
       let owner_meta = &metas[canonical_ref.owner];
       if !matches!(owner_meta.wrap_kind(), WrapKind::Esm)
-        // An inner concatenated module's body runs via its group's shared wrapper; its own
-        // `wrapper_ref` is not a callable declaration (mirrors the finalizer's emission skip).
+        // The body of a member of a deferred group runs in the wrapper of its root. Its own
+        // `wrapper_ref` is not a callable declaration (the finalizer does not emit it).
         || matches!(
           owner_meta.concatenated_wrapped_module_kind,
           ConcatenateWrappedModuleKind::Inner
@@ -232,6 +239,11 @@ pub fn collect_entry_reexported_wrapper_inits(
       }
       let wrapper_ref = owner_meta.wrapper_ref?;
       if wrapper_ref == canonical_ref {
+        return None;
+      }
+      // The deferred namespace object (`x_deferred`) sits outside `init_x`, and a read of it must
+      // not evaluate `x`: an access through the object evaluates it.
+      if owner_meta.deferred_namespace_ref == Some(canonical_ref) {
         return None;
       }
       let canonical_wrapper_ref = symbol_db.canonical_ref_for(wrapper_ref);
@@ -807,6 +819,11 @@ fn add_wrapped_esm_init_targets_for_static_member_reads(
           opaque_use = true;
         }
         SymbolOrMemberExprRef::MemberExpr(member_expr) if member_expr.object_ref == local_ref => {
+          // The finalizer calls this init at the property access. Forwarding the namespace
+          // through an eager import of a barrel does not evaluate the deferred target.
+          if ctx.importer_meta.deferred_access_targets.contains_key(&member_expr.node_id) {
+            continue;
+          }
           if let Some(module_idx) = consumer_local_namespace
             && let Some(property) = member_expr.prop_and_span_list.first()
             && !export_has_consumer_local_init(ctx, module_idx, &property.name)
@@ -816,7 +833,8 @@ fn add_wrapped_esm_init_targets_for_static_member_reads(
           match member_expr.resolution(&ctx.importer_meta.resolved_member_expr_refs) {
             Some(resolution) => {
               if let Some(symbol_ref) = resolution.resolved
-                && !symbol_is_always_inlined(ctx, symbol_ref)
+                && (!symbol_is_always_inlined(ctx, symbol_ref)
+                  || declaring_module_has_side_effects(ctx, symbol_ref))
               {
                 add_wrapped_esm_init_target_for_symbol(
                   ctx,
@@ -848,6 +866,17 @@ fn symbol_is_always_inlined(ctx: &WrappedEsmInitTargetContext<'_>, symbol_ref: S
   ctx.constant_value_map.get(&canonical_ref).is_some_and(|meta| {
     !meta.commonjs_export && (mode != InlineConstMode::Smart || meta.safe_to_inline)
   })
+}
+
+/// Whether the module that declares the symbol, or one of its dependencies, has side effects. The
+/// inclusion pass keeps such a module when its constant is inlined, so the read still initializes it.
+fn declaring_module_has_side_effects(
+  ctx: &WrappedEsmInitTargetContext<'_>,
+  symbol_ref: SymbolRef,
+) -> bool {
+  let owner = ctx.symbol_db.canonical_ref_for(symbol_ref).owner;
+  ctx.modules[owner].side_effects().has_side_effects()
+    || ctx.metas[owner].has_side_effectful_dependency(ctx.modules)
 }
 
 /// Whether this record has a statically resolvable binding consumer. A side-effect-only import has
@@ -883,6 +912,12 @@ fn add_wrapped_esm_init_target_for_symbol(
     return;
   }
   let meta = &ctx.metas[canonical_ref.owner];
+  // The deferred namespace object (`x_deferred`) sits outside `init_x`, and a read of it must not
+  // evaluate `x`: an access through the object evaluates it. An import of a re-exported deferred
+  // namespace (`export { ns }`) reaches this symbol.
+  if meta.deferred_namespace_ref == Some(canonical_ref) {
+    return;
+  }
   let transparent_order_wrapper =
     ctx.order_wrap_state.reexport_init_is_transparent(canonical_ref.owner);
   if wrapped_esm_target_is_reachable(
@@ -973,15 +1008,13 @@ fn wrapped_esm_target_is_reachable(
     .esm_init_target(module_idx, meta)
     .is_some_and(|target| wrapper_is_reachable(target.wrapper_ref))
     && meta.is_included
-    && !matches!(
-      meta.concatenated_wrapped_module_kind,
-      rolldown_common::ConcatenateWrappedModuleKind::Inner
-    )
+    && !matches!(meta.concatenated_wrapped_module_kind, ConcatenateWrappedModuleKind::Inner)
 }
 
 /// Whether an included, unwrapped forwarder discharges every static-import obligation.
-/// An import must be included, non-nested, and non-consumer-local to discharge its targets.
-/// Otherwise, the caller delegates only the targets collected by [`forwarder_discharged_targets`].
+/// An import discharges its targets only when [`record_is_init_obligation`] lets the forwarder
+/// emit them, so a consumer-local route discharges nothing. When some import does not discharge,
+/// the caller delegates only the targets collected by [`forwarder_discharged_targets`].
 fn eager_forwarder_discharges_own_hops(
   ctx: &WrappedEsmInitTargetContext<'_>,
   module_idx: ModuleIdx,
@@ -993,10 +1026,17 @@ fn eager_forwarder_discharges_own_hops(
   ctx.stmt_infos[module_idx].iter_enumerated_without_namespace_stmt().all(
     |(stmt_idx, stmt_info)| {
       stmt_info.import_records.iter().all(|rec_idx| {
-        module.import_records[*rec_idx].kind != ImportKind::Import
-          || (meta.stmt_info_included.has_bit(stmt_idx)
-            && !ctx.order_wrap_state.is_nested_reexport_record(module_idx, *rec_idx)
-            && !ctx.order_wrap_state.is_consumer_local_reexport_record(module_idx, *rec_idx))
+        let rec = &module.import_records[*rec_idx];
+        rec.kind != ImportKind::Import
+          || rec.is_defer_phase()
+          || record_is_init_obligation(
+            ObligationPurpose::Emit,
+            ctx.order_wrap_state,
+            module,
+            rec,
+            *rec_idx,
+            meta.stmt_info_included.has_bit(stmt_idx),
+          )
       })
     },
   )
@@ -1178,6 +1218,7 @@ pub fn collect_order_wrap_esm_init_targets(
         continue;
       }
       if rec.kind == ImportKind::Import
+        && !rec.is_defer_phase()
         && let Some(sub_importee_idx) = rec.resolved_module
       {
         let carrier_key = OrderCjsCarrierKey { importer: importee.idx, record: rec_idx };
@@ -1217,7 +1258,10 @@ fn collect_eager_retained_path_modules(
       continue;
     }
     for (rec_idx, rec) in module.import_records.iter_enumerated() {
-      if rec.kind != ImportKind::Import || !retained_records.contains(&(module_idx, rec_idx)) {
+      if rec.kind != ImportKind::Import
+        || rec.is_defer_phase()
+        || !retained_records.contains(&(module_idx, rec_idx))
+      {
         continue;
       }
       let Some(importee_idx) = rec.resolved_module else {

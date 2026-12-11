@@ -10,6 +10,7 @@ export default defineTest({
         compress: true,
         mangle: true,
         codegen: true,
+        mangleProps: { include: /^_/ },
       },
     },
     plugins: [

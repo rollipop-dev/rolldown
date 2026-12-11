@@ -17,6 +17,7 @@ const ignoreTests = [
   "rollup@form@jsx@preserves-jsx-spread-attribute: preserves JSX spread attributes",
   "rollup@form@jsx@preserves-jsx-spread-child: preserves JSX spread children",
   "rollup@form@jsx@preserves-jsx-text: preserves JSX text",
+  "rollup@form@jsx@preserves-jsx-this-member-expression: preserves `this` in JSX member expressions, includes the properties it accesses and rewrites it at the top level",
   "rollup@form@jsx@preserves-native-elements: preserves native JSX elements",
   "rollup@form@jsx@preserves-react: preserves React variable when preserving JSX output",
   "rollup@form@jsx@preserves-react-global: preserves React variable when preserving JSX output",
@@ -45,6 +46,23 @@ const ignoreTests = [
   "rollup@function@jsx@missing-jsx-export: throws when the JSX factory is not exported",
   "rollup@function@jsx@automatic-string-attribute-values: uses the decoded value of JSX string attributes and keys in automatic mode",
   "rollup@function@jsx@classic-string-attribute-values: uses the decoded value of JSX string attributes in classic mode",
+  "rollup@function@jsx@this-member-expression: keeps `this` as the object of JSX member expressions inside functions",
+  "rollup@function@circular-namespace-read-in-jsx-before-module: creates namespace objects early if a module in a cycle reads them in JSX before their module ran",
+
+  // ## Rollup 5 changed these tests, so their Rollup 5 versions are ported to
+  // ## packages/rolldown/tests/fixtures/topics/import-attributes/rollup-5
+  "rollup@form@import-attributes@escapes-attribute-values: serializes quotes, backslashes and line terminators in import attribute values",
+  "rollup@form@import-attributes@keeps-static-assertions: keeps any import assertions on input@generates es",
+  "rollup@form@import-attributes@keeps-static-attributes: keeps any import attributes on input@generates es",
+  "rollup@form@import-attributes@plugin-attributes-resolveid: allows plugins to read and write import attributes in resolveId",
+  "rollup@function@import-assertions@plugin-assertions-this-resolve: allows plugins to provide attributes for this.resolve",
+  // Replaced by `does-not-warn-assertion-conflicts`
+  "rollup@function@import-assertions@warn-assertion-conflicts: warns for conflicting import attributes",
+  // Rollup 5 turned these into copies of `keeps-static-attributes`
+  "rollup@form@import-attributes@keeps-static-attributes-key-default: keeps any import attributes on input using import attributes with \"with\" key@generates es",
+  "rollup@form@import-attributes@keeps-static-attributes-key-with: keeps any import attributes on input using import attributes with \"with\" key@generates es",
+  // Needs `experimental.importAttributes`
+  "rollup@function@import-assertions@warn-unresolvable-assertions: warns for dynamic import attributes that cannot be resolved",
 
   // --------------------------------------------------------------------------------------
   // # Test infraructure related ignores
@@ -119,6 +137,8 @@ const ignoreTests = [
   "rollup@form@supports-core-js: supports core-js", // relies on @rollup/plugin-commonjs
   "rollup@form@supports-es5-shim: supports es5-shim", // relies on @rollup/plugin-commonjs
   "rollup@form@supports-es6-shim: supports es6-shim", // relies on @rollup/plugin-commonjs
+  "rollup@chunking form@chunk-assigment-in-dynamic: the content of c.js is complete@generates cjs", // relies on @rollup/plugin-commonjs
+  "rollup@chunking form@chunk-assigment-in-dynamic: the content of c.js is complete@generates es", // relies on @rollup/plugin-commonjs
   "rollup@chunking form@option-virtual-dirname: expect the directory name for \"virtual\" files to be rollup_virtual@generates cjs", // relies on @rollup/plugin-commonjs
   "rollup@chunking form@option-virtual-dirname: expect the directory name for \"virtual\" files to be rollup_virtual@generates es", // relies on @rollup/plugin-commonjs
   "rollup@chunking form@preserve-modules-commonjs: Handles output from @rollup/plugin-commonjs@generates cjs", // relies on @rollup/plugin-commonjs
@@ -150,6 +170,7 @@ const ignoreTests = [
   "rollup@function@exports-are-not-defined: Throw descriptive error message for used export is not defined", // the input code triggers a different error in rolldown
   "rollup@function@dynamic-import-call-method-with-this-await: includes the correct \"this\" context when calling a method on a dynamically imported module via \"await\"", // Rolldown does not necessarily keep the `this` value for exported functions
   "rollup@sourcemaps@names-transformed-render-chunk: names are recovered if transforms are used@generates es", // the assertion expects spaces not to be injected, but the default `minify: 'dce-only'` injects it
+  "rollup@function@warning-in-unmapped-sourcemap-code: reports warnings at generated locations for explicitly unmapped lines", // returns decodedMap in `transform` hook
 ]
 
 module.exports = {

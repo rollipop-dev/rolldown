@@ -53,6 +53,8 @@ impl GenerateStage<'_> {
       self.finalized_module_namespace_ref_usage(chunk_graph, &order_state);
       order_analysis = self.analyze_execution_order(chunk_graph, used_symbol_refs_builder);
     }
+    let order_analysis =
+      order_analysis.or_else(|| self.plan_grouped_dynamic_imports(chunk_graph, &mut order_state));
     if let Some(analysis) = &order_analysis
       && self.apply_order_wraps(chunk_graph, analysis, used_symbol_refs_builder, &mut order_state)
     {
@@ -66,10 +68,22 @@ impl GenerateStage<'_> {
       && order_analysis.as_ref().is_some_and(|analysis| analysis.plan.is_empty())
       && !order_state.has_consumer_local_reexport_routes()
     {
-      self.fold_runtime_chunk_after_order_lowering(chunk_graph, &order_state);
+      self.fold_runtime_chunk_after_order_lowering(
+        chunk_graph,
+        &order_state,
+        used_symbol_refs_builder,
+      );
       chunk_graph.sort_chunk_modules(self.link_output, self.options);
       self.renumber_live_chunks(chunk_graph);
     }
+
+    // Decide which preserved ESM modules can expose their native chunk namespace instead of
+    // synthesizing `__exportAll` objects, before the unused-runtime sweep checks helper demand.
+    self.finalize_native_chunk_namespaces(
+      chunk_graph,
+      used_symbol_refs_builder.view(),
+      &order_state,
+    );
 
     // The runtime sweep must observe the final namespace/external facts above. Order wrappers
     // carry their runtime demand in `OrderWrapState`, outside the link-stage metadata inspected
@@ -88,7 +102,8 @@ impl GenerateStage<'_> {
     let (mut final_esm_init_metadata, mut link_state) =
       self.compute_final_chunk_links(chunk_graph, used_symbol_refs_builder.view(), &order_state);
     // See internal-docs/code-splitting/implementation.md: derived exports include generated
-    // bindings that strict entries must keep behind a public facade.
+    // bindings that strict entries must keep behind a public facade. A deferred entry module
+    // gets the same facade, so that another chunk can load its code without evaluating it.
     if self.preserve_strict_entry_signatures(
       chunk_graph,
       used_symbol_refs_builder.view(),
@@ -101,6 +116,7 @@ impl GenerateStage<'_> {
           chunk_graph,
           None,
           super::chunk_optimizer::RuntimeMergeCascade::Full,
+          used_symbol_refs_builder,
         );
       }
       chunk_graph.sort_chunk_modules(self.link_output, self.options);
@@ -113,6 +129,13 @@ impl GenerateStage<'_> {
       (final_esm_init_metadata, link_state) =
         self.compute_final_chunk_links(chunk_graph, used_symbol_refs_builder.view(), &order_state);
     }
+
+    #[cfg(debug_assertions)]
+    self.debug_assert_dynamic_entry_namespaces(
+      chunk_graph,
+      used_symbol_refs_builder.view(),
+      &link_state,
+    );
 
     let rendered_chunk_count = chunk_graph
       .chunk_table

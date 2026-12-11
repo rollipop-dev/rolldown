@@ -1,5 +1,10 @@
 # Rollipop lazy imports & cached interop namespaces — Design
 
+> **Deprecated:** `output.lazyImports` is replaced by `import defer`
+> (`experimental.importDefer`, see [../rollipop-import-defer/design.md](../rollipop-import-defer/design.md))
+> and will be removed. The two options cannot be combined. The cached interop namespaces below
+> stay.
+
 ## Summary
 
 The Rollipop output format registers every module as a factory and runs it on

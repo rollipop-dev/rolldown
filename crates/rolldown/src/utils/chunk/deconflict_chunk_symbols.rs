@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use oxc_str::CompactStr;
 
 use crate::{
@@ -16,9 +18,10 @@ use crate::{
   },
 };
 use arcstr::ArcStr;
+use oxc_index::IndexVec;
 use rolldown_common::{
-  Chunk, ChunkIdx, ChunkKind, GetLocalDb, ImportKind, ModuleIdx, NormalModule, OutputFormat,
-  StmtInfo, SymbolRef, WrapKind,
+  Chunk, ChunkIdx, ChunkKind, ChunkModulesOrderBy, GetLocalDb, ImportKind, ModuleIdx, NormalModule,
+  OutputFormat, StmtInfo, StmtInfos, SymbolRef, WrapKind,
 };
 use rolldown_utils::{concat_string, ecmascript::legitimize_identifier_name};
 use rustc_hash::FxHashMap;
@@ -45,21 +48,31 @@ pub struct InlineNamingInput {
 /// `inline` is `Some` for a file that reads the records of inline common chunks (see
 /// [`InlineNamingInput`]).
 #[tracing::instrument(level = "trace", skip_all)]
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn deconflict_chunk_symbols(
   chunk_idx: ChunkIdx,
   chunk: &mut Chunk,
   link_output: &LinkStageOutput,
   order_wrap_state: &OrderWrapState,
   format: OutputFormat,
+  chunk_modules_order: ChunkModulesOrderBy,
+  node_require_ref: Option<SymbolRef>,
   index_chunk_id_to_name: &FxHashMap<ChunkIdx, ArcStr>,
   chunk_assignments: ChunkAssignments<'_>,
+  finalized_cjs_ns_maps: &IndexVec<ChunkIdx, FxHashMap<SymbolRef, SymbolRef>>,
   inline: Option<&InlineNamingInput>,
 ) -> Option<FileInlineNames> {
   // The modules and chunks whose root-scope declarations land in this file.
   let own_chunk = [chunk_idx];
+  let mut own_modules;
   let (modules, chunks): (&[ModuleIdx], &[ChunkIdx]) = match inline {
     Some(inline) => (&inline.modules, &inline.chunks),
+    None if matches!(chunk_modules_order, ChunkModulesOrderBy::ModuleId) => {
+      // The renamer visits modules in reverse execution order. Module-id printing can move leaves.
+      own_modules = chunk.modules.clone();
+      own_modules.sort_unstable_by_key(|idx| link_output.module_table[*idx].exec_order());
+      (&own_modules, &own_chunk)
+    }
     None => (&chunk.modules, &own_chunk),
   };
   let inner_binding_names = InnerBindingNames::new(
@@ -67,11 +80,23 @@ pub fn deconflict_chunk_symbols(
       .iter()
       .filter_map(|&idx| {
         let scoping = link_output.symbol_db[idx].as_ref()?.ast_scopes.scoping();
-        Some((scoping, matches!(link_output.metas[idx].wrap_kind(), WrapKind::Cjs)))
+        let root_is_inner = matches!(link_output.metas[idx].wrap_kind(), WrapKind::Cjs);
+        // Modules with no inner scopes cannot contribute any inner binding names.
+        (root_is_inner || scoping.scopes_len() > 1).then_some((scoping, root_is_inner))
       })
       .collect(),
   );
-  let mut renamer = Renamer::new(&link_output.symbol_db, format, inner_binding_names);
+  let mut renamer = Renamer::with_capacity(
+    &link_output.symbol_db,
+    format,
+    inner_binding_names,
+    modules.len().saturating_mul(2),
+  );
+  for &module_idx in modules {
+    if let Some(db) = &link_output.symbol_db[module_idx] {
+      renamer.add_catch_var_name_groups(module_idx, db.ast_scopes.scoping());
+    }
+  }
   reserve_fixed_names(&mut renamer, modules, link_output, format);
 
   if matches!(format, OutputFormat::Iife | OutputFormat::Umd | OutputFormat::Cjs) {
@@ -102,24 +127,14 @@ pub fn deconflict_chunk_symbols(
       meta.referenced_symbols_by_entry_point_chunk.iter().for_each(
         |(symbol_ref, came_from_cjs)| {
           if !came_from_cjs {
+            let canonical_ref = link_output.symbol_db.canonical_ref_for(*symbol_ref);
             renamer
-              .add_symbol_in_root_scope(*symbol_ref, root_binding_kind(link_output, *symbol_ref));
+              .add_symbol_in_root_scope(*symbol_ref, root_binding_kind(link_output, canonical_ref));
           }
         },
       );
     }
     ChunkKind::Common => {}
-  }
-  if matches!(format, OutputFormat::Esm) {
-    chunk.direct_imports_from_external_modules.iter().for_each(|(module, _)| {
-      let db = link_output.symbol_db.local_db(*module);
-      db.classic_data.iter_enumerated().for_each(|(symbol, _)| {
-        let symbol_ref = (*module, symbol).into();
-        if link_output.used_external_symbols.contains(&symbol_ref) {
-          renamer.add_symbol_in_root_scope(symbol_ref, RootBindingKind::Authored);
-        }
-      });
-    });
   }
 
   // The renamer relies on `modules` being in ascending exec_order so that
@@ -133,6 +148,9 @@ pub fn deconflict_chunk_symbols(
       .is_sorted(),
     "modules must be in ascending exec_order for deconfliction"
   );
+
+  let cjs_ns_maps = chunks.iter().map(|idx| &finalized_cjs_ns_maps[*idx]);
+  let nonempty_cjs_ns_maps = cjs_ns_maps.filter(|map| !map.is_empty()).collect::<Vec<_>>();
 
   modules
     .iter()
@@ -165,8 +183,9 @@ pub fn deconflict_chunk_symbols(
         // finalizer's `remove_unused_top_level_stmt`); without it a user top-level binding named
         // `__esmMin`/`__esm` co-hosted with the runtime collides with the forced helper declaration.
         .filter(|(idx, stmt_info)| {
-          (meta.stmt_info_included.has_bit(*idx)
-            || order_wrap_state.forces_runtime_stmt(&link_output.runtime, module.idx, stmt_info))
+          (*idx != StmtInfos::NAMESPACE_STMT_IDX || !meta.native_chunk_namespace)
+            && (meta.stmt_info_included.has_bit(*idx)
+              || order_wrap_state.forces_runtime_stmt(&link_output.runtime, module.idx, stmt_info))
             && !stmt_info.import_records.iter().any(|rec_idx| {
               order_wrap_state.has_order_cjs_carrier(
                 crate::stages::generate_stage::order_wrap_state::OrderCjsCarrierKey {
@@ -181,7 +200,13 @@ pub fn deconflict_chunk_symbols(
             let symbol_ref = declared_symbol.inner();
             let canonical_ref = link_output.symbol_db.canonical_ref_for(symbol_ref);
             // Import statement declared some symbols that come from other module, those symbol should be skipped
-            if canonical_ref.owner != module.idx {
+            // The first importer of a merged CommonJS namespace declares it (`merge_cjs_namespace`),
+            // so the namespace is named there, also when a later importer owns its canonical symbol.
+            let naming_owner = nonempty_cjs_ns_maps
+              .iter()
+              .find_map(|map| map.get(&canonical_ref))
+              .map_or(canonical_ref.owner, |first| first.owner);
+            if naming_owner != module.idx {
               continue;
             }
             // In a CJS-wrapped module only facade symbols (the `require_foo` wrapper, namespace
@@ -208,15 +233,21 @@ pub fn deconflict_chunk_symbols(
     }
   }
 
-  // Though, those symbols in `imports_from_other_chunks` doesn't belong to this chunk, but in the final output, they still behave
-  // like declared in this chunk. This is because we need to generate import statements in this chunk to import symbols from other
-  // statements. Those `import {...} from './other-chunk.js'` will declared these outside symbols in this chunk, so symbols that
-  // point to them can be resolved in runtime.
-  // So we add them in the deconflict process to generate conflict-less names in this chunk.
-  chunk.imports_from_other_chunks.iter().flat_map(|(_, items)| items.iter()).for_each(|item| {
-    renamer
-      .add_symbol_in_root_scope(item.import_ref, root_binding_kind(link_output, item.import_ref));
-  });
+  // Import bindings are top-level bindings too. They are named after the modules' declarations,
+  // as in Rollup: a declaration's name shows in `.name` and .d.ts output; an import alias does not.
+  if matches!(format, OutputFormat::Esm) {
+    chunk.direct_imports_from_external_modules.iter().for_each(|(module, _)| {
+      let db = link_output.symbol_db.local_db(*module);
+      db.classic_data.iter_enumerated().for_each(|(symbol, _)| {
+        let symbol_ref = (*module, symbol).into();
+        if link_output.used_external_symbols.contains(&symbol_ref) {
+          renamer.add_symbol_in_root_scope(symbol_ref, RootBindingKind::Authored);
+        }
+      });
+    });
+  }
+  let imports_node_require =
+    name_cross_chunk_imports(chunk, link_output, node_require_ref, &mut renamer);
 
   chunk.require_binding_names_for_other_chunks = chunk
     .imports_from_other_chunks
@@ -291,8 +322,28 @@ pub fn deconflict_chunk_symbols(
 
   rename_shadowing_symbols_in_nested_scopes(modules, link_output, format, &mut renamer);
 
+  if imports_node_require {
+    chunk.node_require_factory =
+      Some((renamer.create_conflictless_name("__createRequire"), OnceLock::new()));
+  }
   chunk.canonical_names = renamer.into_canonical_names();
   inline_names
+}
+
+fn name_cross_chunk_imports(
+  chunk: &Chunk,
+  link_output: &LinkStageOutput,
+  node_require_ref: Option<SymbolRef>,
+  renamer: &mut Renamer<'_>,
+) -> bool {
+  let mut imports_node_require = false;
+  for item in chunk.imports_from_other_chunks.values().flatten() {
+    let canonical_ref = link_output.symbol_db.canonical_ref_for(item.import_ref);
+    renamer
+      .add_symbol_in_root_scope(item.import_ref, root_binding_kind(link_output, canonical_ref));
+    imports_node_require |= node_require_ref == Some(canonical_ref);
+  }
+  imports_node_require
 }
 
 /// Reserve the names that no top-level binding can take:
@@ -323,7 +374,7 @@ fn reserve_fixed_names(
     })
     .flatten()
     .for_each(|name| {
-      renamer.reserve(CompactStr::new(name));
+      renamer.reserve_str(name);
     });
   modules.iter().filter_map(|&idx| link_output.module_table[idx].as_normal()).for_each(|module| {
     let wrapper_params = if matches!(link_output.metas[module.idx].wrap_kind(), WrapKind::Cjs) {
@@ -335,7 +386,7 @@ fn reserve_fixed_names(
       .into_iter()
       .chain(wrapper_params.iter().copied())
     {
-      renamer.reserve(CompactStr::new_const(name));
+      renamer.reserve_str(name);
     }
   });
 }
@@ -367,8 +418,7 @@ fn is_external_import_declaration(
 /// these facades, and `rename_shadowing_symbols_in_nested_scopes` checks those references at their
 /// locations. The facades of an external module are also authored, because their names come from
 /// the source that imports them.
-fn root_binding_kind(link_output: &LinkStageOutput, symbol_ref: SymbolRef) -> RootBindingKind {
-  let canonical_ref = link_output.symbol_db.canonical_ref_for(symbol_ref);
+fn root_binding_kind(link_output: &LinkStageOutput, canonical_ref: SymbolRef) -> RootBindingKind {
   if canonical_ref.owner == link_output.runtime.id() {
     return RootBindingKind::Synthesized;
   }
@@ -439,15 +489,24 @@ fn rename_shadowing_symbols_in_nested_scopes<'a>(
     let Some(db) = &link_output.symbol_db[module_idx] else {
       continue;
     };
-
-    let mut ctx = NestedScopeRenamer {
-      module_idx,
-      module,
-      db,
-      scoping: db.ast_scopes.scoping(),
-      link_output,
-      renamer,
+    let scoping = db.ast_scopes.scoping();
+    let root_scope_is_inner = matches!(link_output.metas[module_idx].wrap_kind(), WrapKind::Cjs);
+    if !root_scope_is_inner && scoping.scopes_len() <= 1 {
+      continue;
+    }
+    let root_scope_id = scoping.root_scope_id();
+    let has_inner_bindings = if root_scope_is_inner {
+      scoping.iter_bindings().any(|(_, bindings)| !bindings.is_empty())
+    } else {
+      scoping
+        .iter_bindings()
+        .any(|(scope_id, bindings)| scope_id != root_scope_id && !bindings.is_empty())
     };
+    if !has_inner_bindings {
+      continue;
+    }
+
+    let mut ctx = NestedScopeRenamer { module_idx, module, db, scoping, link_output, renamer };
 
     ctx.rename_bindings_shadowing_star_imports();
     ctx.rename_bindings_shadowing_named_imports();

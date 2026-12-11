@@ -145,6 +145,11 @@ var Module = /*#__PURE__*/ function() {
    */ this.exportsHolder = {
             exports: null
         };
+        /**
+   * A CommonJS module registers its raw `module.exports`; `requestLazy` builds the `__toESM`
+   * view on top. ESM registers its namespace, used as is.
+   * @type {boolean}
+   */ this.isCommonJs = false;
         this.id = id;
     }
     _create_class(Module, [
@@ -230,22 +235,13 @@ export var DevRuntime = /*#__PURE__*/ function() {
    * no HMR decisions; accepting, disposing, and reloading live behind these hooks.
    * @type {DevRuntimeHooks | null}
    */ this.hooks = null;
+        /** @type {Map<string, Promise<any>>} */ this.lazyRequests = new Map();
         /** @internal */ // @ts-expect-error The variable will be injected at build time.
         this.__toESM = __toESM;
         /** @internal */ // @ts-expect-error The variable will be injected at build time.
         this.__toCommonJS = __toCommonJS;
         /** @internal */ // @ts-expect-error The variable will be injected at build time.
         this.__exportAll = __exportAll;
-        /**
-   * @param {boolean} [isNodeMode]
-   * @returns {(mod: any) => any}
-   * @internal
-   */ // @ts-expect-error The variable will be injected at build time.
-        this.__toDynamicImportESM = function(isNodeMode) {
-            return function(mod) {
-                return __toESM(mod.default, isNodeMode);
-            };
-        };
         /** @internal */ // @ts-expect-error The variable will be injected at build time.
         this.__reExport = __reExport;
         this.clientId = clientId;
@@ -403,13 +399,15 @@ export var DevRuntime = /*#__PURE__*/ function() {
             /**
    * @param {string} id
    * @param {{ exports: any }} [exportsHolder]
+   * @param {boolean | 0 | 1} [isCommonJs]
    */ key: "registerModule",
             value: function registerModule(id) {
                 var exportsHolder = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : {
                     exports: {}
-                };
+                }, isCommonJs = arguments.length > 2 && arguments[2] !== void 0 ? arguments[2] : false;
                 var module = new Module(id);
                 module.exportsHolder = exportsHolder;
+                module.isCommonJs = !!isCommonJs;
                 this.moduleCache.set(id, module);
             }
         },
@@ -490,6 +488,9 @@ export var DevRuntime = /*#__PURE__*/ function() {
             value: function removeModuleCache(id) {
                 var _this_hooks;
                 this.moduleCache.delete(id);
+                // `registerModule` installs a fresh namespace on every run, so a kept memo would hand a
+                // later `import()` the pre-edit exports forever.
+                this.lazyRequests.delete(id);
                 (_this_hooks = this.hooks) === null || _this_hooks === void 0 ? void 0 : _this_hooks.onModuleCacheRemoval(id);
             }
         },
@@ -523,6 +524,131 @@ export var DevRuntime = /*#__PURE__*/ function() {
                     console.warn("Module ".concat(id, " not found"));
                     return {};
                 }
+            }
+        },
+        {
+            /**
+   * The entry point for a lazy `import()`. `id` is the module the boundary stands for;
+   * `proxyModuleId` is the boundary's own id, used only to load the chunk.
+   *
+   * Nothing is registered under the boundary id, deliberately. A cache entry with no factory
+   * behind it reads as "executed" to the HMR boundary walk, and `applyUpdate` turns an
+   * updated-but-factory-less module into a full page reload.
+   *
+   * A rejection is memoized like any other outcome, matching `import()` of a module that
+   * threw. Retrying could not work anyway: a factory registers its module before running its
+   * body, so re-running `initModule` would return half-initialized exports as success.
+   *
+   * A CommonJS module resolves to its `__toESM` view, as in a production build. The runtime
+   * decides from the registration: the importer is compiled before the importee is in the
+   * graph. `isNodeMode` is the importer's choice, so the view is built per call, not memoized.
+   *
+   * @param {string} id
+   * @param {string} proxyModuleId
+   * @param {boolean | 0 | 1} [isNodeMode]
+   * @returns {Promise<any>}
+   */ key: "requestLazy",
+            value: function requestLazy(id, proxyModuleId, isNodeMode) {
+                var _this = this;
+                var pending = this.lazyRequests.get(id);
+                if (!pending) {
+                    // Factories outlive `removeModuleCache`, so an evicted module can be re-run without the
+                    // server — and must be, since the memo went with the cache entry. `Promise.resolve` keeps
+                    // a synchronous `initModule` throw from escaping the call site.
+                    pending = this.isRunnableHere(id) ? Promise.resolve().then(function() {
+                        return _this.initModule(id);
+                    }) : Promise.resolve().then(function() {
+                        return _this.loadLazyChunk(proxyModuleId);
+                    }).then(function() {
+                        return _this.initModule(id);
+                    });
+                    this.lazyRequests.set(id, pending);
+                }
+                return pending.then(function(exports) {
+                    var _this_moduleCache_get;
+                    return ((_this_moduleCache_get = _this.moduleCache.get(id)) === null || _this_moduleCache_get === void 0 ? void 0 : _this_moduleCache_get.isCommonJs) ? _this.__toESM(exports, isNodeMode) : exports;
+                });
+            }
+        },
+        {
+            /**
+   * Whether `id` can run without the server: every module its run reaches through static
+   * imports already ran or has a factory. A factory alone is not enough, because a patch
+   * can ship a module without the static imports it never needed (#11028).
+   * @internal
+   * @param {string} id
+   */ key: "isRunnableHere",
+            value: function isRunnableHere(id) {
+                var seen = new Set([
+                    id
+                ]);
+                var queue = [
+                    id
+                ];
+                var _iteratorNormalCompletion = true, _didIteratorError = false, _iteratorError = undefined;
+                try {
+                    for(var _iterator = queue[Symbol.iterator](), _step; !(_iteratorNormalCompletion = (_step = _iterator.next()).done); _iteratorNormalCompletion = true){
+                        var current = _step.value;
+                        var _ref;
+                        var _this_staticImports_get;
+                        if (this.moduleCache.has(current)) continue;
+                        if (!this.factories.has(current)) return false;
+                        var _iteratorNormalCompletion1 = true, _didIteratorError1 = false, _iteratorError1 = undefined;
+                        try {
+                            for(var _iterator1 = ((_ref = (_this_staticImports_get = this.staticImports.get(current)) === null || _this_staticImports_get === void 0 ? void 0 : _this_staticImports_get.edges) !== null && _ref !== void 0 ? _ref : [])[Symbol.iterator](), _step1; !(_iteratorNormalCompletion1 = (_step1 = _iterator1.next()).done); _iteratorNormalCompletion1 = true){
+                                var dep = _step1.value;
+                                if (!seen.has(dep)) {
+                                    seen.add(dep);
+                                    queue.push(dep);
+                                }
+                            }
+                        } catch (err) {
+                            _didIteratorError1 = true;
+                            _iteratorError1 = err;
+                        } finally{
+                            try {
+                                if (!_iteratorNormalCompletion1 && _iterator1.return != null) {
+                                    _iterator1.return();
+                                }
+                            } finally{
+                                if (_didIteratorError1) {
+                                    throw _iteratorError1;
+                                }
+                            }
+                        }
+                    }
+                } catch (err) {
+                    _didIteratorError = true;
+                    _iteratorError = err;
+                } finally{
+                    try {
+                        if (!_iteratorNormalCompletion && _iterator.return != null) {
+                            _iterator.return();
+                        }
+                    } finally{
+                        if (_didIteratorError) {
+                            throw _iteratorError;
+                        }
+                    }
+                }
+                return true;
+            }
+        },
+        {
+            /**
+   * Loads the lazy chunk behind a lazy boundary. The chunk only registers factories;
+   * `requestLazy` runs the module afterwards.
+   *
+   * The dev server owns the lazy endpoint, so a server that serves it at another URL (for
+   * example under a public base path) overrides this method.
+   *
+   * @param {string} proxyModuleId
+   * @returns {Promise<unknown>}
+   */ key: "loadLazyChunk",
+            value: function loadLazyChunk(proxyModuleId) {
+                // MARK: - Rollipop
+                // Hermes cannot parse `import()`, so the call is compiled only when a lazy chunk loads.
+                return new Function("specifier", "return import(specifier)")("/@vite/lazy?id=".concat(encodeURIComponent(proxyModuleId), "&clientId=").concat(this.clientId));
             }
         },
         {

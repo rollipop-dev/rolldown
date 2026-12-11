@@ -5,6 +5,7 @@ import path from 'node:path';
 
 import { RUNTIME_MODULE_ID } from '@rollipop/rolldown';
 import { dev } from '@rollipop/rolldown/experimental';
+import { parseSync, Visitor } from '@rollipop/rolldown/utils';
 import { expect, test, vi } from 'vitest';
 
 async function createRuntime() {
@@ -110,6 +111,84 @@ test(
     expect(runtimeModuleCode?.split(read('runtime-extra-dev-common.js'))).toHaveLength(2);
   },
 );
+
+// MARK: - Rollipop
+// Rollipop's HMR runtime extends the injected `DevRuntime`, so a custom implementation keeps
+// getting the common runtime before it (upstream stopped injecting it in rolldown#11776).
+test(
+  'devMode injects the common runtime before a custom implementation',
+  {
+    timeout: 60_000,
+  },
+  async ({ onTestFinished }) => {
+    const dir = path.join(
+      import.meta.dirname,
+      'temp',
+      `custom-runtime-${crypto.randomUUID().slice(0, 8)}`,
+    );
+    fs.mkdirSync(dir, { recursive: true });
+    const input = path.join(dir, 'main.js');
+    fs.writeFileSync(input, 'console.log(1);\n');
+
+    const implement = 'globalThis.__customRuntime = new DevRuntime("custom-client");';
+    let runtimeModuleCode: string | undefined;
+    const engine = await dev(
+      {
+        input,
+        experimental: { devMode: { implement } },
+        plugins: [
+          {
+            name: 'capture-runtime-module',
+            transform(code, id) {
+              if (id === RUNTIME_MODULE_ID) runtimeModuleCode = code;
+            },
+          },
+        ],
+      },
+      { dir: path.join(dir, 'dist') },
+      { watch: getDevWatchOptionsForCi() },
+    );
+    onTestFinished(async () => {
+      await engine.close();
+      if (!process.env.CI) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+    engine.run().catch(() => {});
+    await engine.ensureCurrentBuildFinish();
+
+    const common = fs.readFileSync(
+      new URL(
+        '../../../../crates/rolldown_plugin_hmr/src/runtime/runtime-extra-dev-common.js',
+        import.meta.url,
+      ),
+      'utf8',
+    );
+    expect(runtimeModuleCode?.endsWith(`${common}\n${implement}`)).toBe(true);
+    expect(runtimeModuleCode?.split(common)).toHaveLength(2);
+  },
+);
+
+// MARK: - Rollipop
+// Hermes cannot parse `import()`, and Rollipop injects this copy into every HMR bundle.
+test('the ES5 common runtime has no import() expression', () => {
+  const code = fs.readFileSync(
+    new URL(
+      '../../../../crates/rolldown_plugin_hmr/src/runtime/runtime-extra-dev-common.js',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  const { program, errors } = parseSync('runtime-extra-dev-common.js', code);
+  expect(errors).toEqual([]);
+  let importExpressions = 0;
+  new Visitor({
+    ImportExpression() {
+      importExpressions++;
+    },
+  }).visit(program);
+  expect(importExpressions).toBe(0);
+});
 
 test('registerGraph maintains static + dynamic reverse indexes; getImporters unions them', async () => {
   const { runtime } = await createRuntime();

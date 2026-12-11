@@ -12,6 +12,8 @@ import './late-lazy-chunk/setup.js';
 import './star-reexport-order/setup.js';
 import './circular-named-reexport/setup.js';
 import './circular-namespace-reexport/setup.js';
+import './circular-reexport/setup.js';
 import './circular-import-binding/setup.js';
 import './walk-through-shipped/setup.js';
 import './top-level-await/setup.js';
+import './cjs-interop/setup.js';

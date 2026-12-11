@@ -1,13 +1,18 @@
-use std::collections::{VecDeque, hash_map::Entry};
+use std::{
+  cell::{LazyCell, OnceCell},
+  collections::{VecDeque, hash_map::Entry},
+};
 
 use arcstr::ArcStr;
 use itertools::Itertools;
+use oxc::ast::{Comment, ast::Statement};
 use oxc_index::{IndexVec, index_vec};
+use rolldown_common::StmtInfoMeta;
 use rolldown_common::{
   Chunk, ChunkDebugInfo, ChunkIdx, ChunkKind, ChunkMeta, ChunkReasonType,
-  FacadeChunkEliminationReason, Module, ModuleIdx, ModuleTable, NormalModule,
-  PostChunkOptimizationOperation, PreserveEntrySignatures, RuntimeHelper, UsedSymbolRefsBuilder,
-  WrapKind,
+  FacadeChunkEliminationReason, ImportKind, Module, ModuleIdx, ModuleTable, NormalModule,
+  PostChunkOptimizationOperation, PreserveEntrySignatures, RuntimeHelper, Specifier, SymbolRef,
+  UsedSymbolRefsBuilder, UsedSymbolRefsView, WrapKind, side_effects::DeterminedSideEffects,
 };
 use rolldown_utils::{BitSet, IndexBitSet, indexmap::FxIndexMap};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -18,8 +23,14 @@ use crate::{
 };
 
 use super::{
-  GenerateStage, chunk_ext::ChunkCreationReason, chunk_ext::ChunkDebugExt,
+  GenerateStage,
+  chunk_ext::ChunkCreationReason,
+  chunk_ext::ChunkDebugExt,
   code_splitting::IndexSplittingInfo,
+  compute_cross_chunk_links::chunk_evaluation_order,
+  compute_cross_chunk_links::sort_chunk_importees_by,
+  dynamic_entry_namespace::is_pure_dynamic_entry_chunk,
+  merge_execution_order::{ChunkMerge, MergeOrderCheck},
   simulated_facade_inclusion::include_simulated_facade_namespace,
 };
 
@@ -46,6 +57,10 @@ struct FacadeChunkElimination {
 struct CommonChunkMerge {
   from_chunk_idx: ChunkIdx,
   to_chunk_idx: ChunkIdx,
+  /// Whether the entry chunk takes over the name and the `chunk_reason_type` of the merged group
+  /// chunk. With the reason of the group, the runtime placement does not choose the entry chunk as
+  /// a host for other consumers, as it does not choose the group chunk.
+  inherit_group: bool,
 }
 
 #[derive(Debug, Default)]
@@ -57,9 +72,23 @@ struct ChunkCandidate {
   dependencies: FxHashSet<ChunkIdx>,
   /// Whether any module in this chunk has side effects.
   has_side_effects: bool,
+  /// The chunk that a merge moved the modules of this chunk into.
+  merged_into: Option<ChunkIdx>,
 }
 
 type TempIndexChunks = IndexVec<ChunkIdx, ChunkCandidate>;
+
+/// The dynamic entry chunks that each user-defined entry can reach.
+struct ReachedDynamicEntries {
+  /// Keyed by the chunk that already holds the entry module. A common module is merged only into
+  /// such a chunk. An entry whose module is still pending or sits in another chunk has no key.
+  /// The leak check can't see the side effects of that module, and a facade can form an import
+  /// cycle.
+  by_host_chunk: FxHashMap<ChunkIdx, FxHashSet<ChunkIdx>>,
+  /// Keyed by the entry chunk, for every user-defined entry. The leak check reads it, because an
+  /// entry whose module is still pending can load these dynamic entries too.
+  by_entry_chunk: FxHashMap<ChunkIdx, FxHashSet<ChunkIdx>>,
+}
 
 /// A temporary structure for managing chunk graph optimizations.
 /// Only store simplified information needed during optimization passes.
@@ -108,6 +137,7 @@ impl ChunkOptimizationGraph {
           needs_creation: false,
           dependencies: FxHashSet::default(),
           has_side_effects,
+          merged_into: None,
         }
       })
       .collect();
@@ -141,6 +171,7 @@ impl ChunkOptimizationGraph {
         needs_creation: true,
         dependencies: FxHashSet::default(),
         has_side_effects: module_has_side_effects,
+        merged_into: None,
       };
       let chunk_idx = self.chunks.push(temp_chunk);
       self.bits_to_chunk_idx.insert(bits.clone(), chunk_idx);
@@ -198,6 +229,16 @@ impl ChunkOptimizationGraph {
         }
       }
       self.chunks[chunk_idx].modules = modules;
+    }
+  }
+
+  pub fn add_entry_export_dependencies(&mut self, chunk_idx: ChunkIdx, targets: &[ModuleIdx]) {
+    for &module_idx in targets {
+      if let Some(dep_chunk_idx) = self.module_to_chunk[module_idx]
+        && dep_chunk_idx != chunk_idx
+      {
+        self.chunks[chunk_idx].dependencies.insert(dep_chunk_idx);
+      }
     }
   }
 
@@ -278,9 +319,10 @@ impl ChunkOptimizationGraph {
     target_chunk_idx: ChunkIdx,
     source_chunk_idx: ChunkIdx,
   ) {
-    let source = &self.chunks[source_chunk_idx];
+    let source = &mut self.chunks[source_chunk_idx];
     let source_has_side_effects = source.has_side_effects;
-    let source_dependencies = std::mem::take(&mut self.chunks[source_chunk_idx].dependencies);
+    source.merged_into = Some(target_chunk_idx);
+    let source_dependencies = std::mem::take(&mut source.dependencies);
     for dep_chunk_idx in source_dependencies {
       // Don't add self-reference
       if dep_chunk_idx != target_chunk_idx {
@@ -290,6 +332,51 @@ impl ChunkOptimizationGraph {
     // Remove self-reference if it exists (source might have depended on target)
     self.chunks[target_chunk_idx].dependencies.remove(&target_chunk_idx);
     self.chunks[target_chunk_idx].has_side_effects |= source_has_side_effects;
+  }
+
+  /// The modules that the chunk held before any merge.
+  pub(super) fn modules(&self, chunk_idx: ChunkIdx) -> &[ModuleIdx] {
+    &self.chunks[chunk_idx].modules
+  }
+
+  /// The chunk that held the module before any merge.
+  pub(super) fn chunk_of(&self, module_idx: ModuleIdx) -> Option<ChunkIdx> {
+    self.module_to_chunk[module_idx]
+  }
+
+  /// The chunk that holds the modules of `chunk_idx` now. A dependency keeps the index of a chunk
+  /// after a merge moved its modules.
+  pub(super) fn merged_representative(&self, mut chunk_idx: ChunkIdx) -> ChunkIdx {
+    while let Some(target_chunk_idx) = self.chunks[chunk_idx].merged_into {
+      chunk_idx = target_chunk_idx;
+    }
+    chunk_idx
+  }
+
+  /// The chunks that `target_chunk_idx` imports, directly or not, after a merge of
+  /// `source_chunk_idxs` into it.
+  pub(super) fn imported_after_merge(
+    &self,
+    source_chunk_idxs: &[ChunkIdx],
+    target_chunk_idx: ChunkIdx,
+  ) -> FxHashSet<ChunkIdx> {
+    let mut imported = FxHashSet::default();
+    let mut stack: Vec<ChunkIdx> = source_chunk_idxs
+      .iter()
+      .flat_map(|&source_chunk_idx| &self.chunks[source_chunk_idx].dependencies)
+      .chain(&self.chunks[target_chunk_idx].dependencies)
+      .copied()
+      .collect();
+    while let Some(chunk_idx) = stack.pop() {
+      let chunk_idx = self.merged_representative(chunk_idx);
+      if !source_chunk_idxs.contains(&chunk_idx)
+        && chunk_idx != target_chunk_idx
+        && imported.insert(chunk_idx)
+      {
+        stack.extend(self.chunks[chunk_idx].dependencies.iter().copied());
+      }
+    }
+    imported
   }
 }
 
@@ -309,8 +396,9 @@ impl GenerateStage<'_> {
   fn construct_static_entry_to_reached_dynamic_entries_map(
     &self,
     chunk_graph: &ChunkGraph,
-  ) -> FxHashMap<ChunkIdx, FxHashSet<ChunkIdx>> {
-    let mut ret: FxHashMap<ChunkIdx, FxHashSet<ChunkIdx>> = FxHashMap::default();
+  ) -> ReachedDynamicEntries {
+    let mut by_host_chunk: FxHashMap<ChunkIdx, FxHashSet<ChunkIdx>> = FxHashMap::default();
+    let mut by_entry_chunk: FxHashMap<ChunkIdx, FxHashSet<ChunkIdx>> = FxHashMap::default();
     let dynamic_entry_modules = chunk_graph
       .chunk_table
       .iter_enumerated()
@@ -321,15 +409,14 @@ impl GenerateStage<'_> {
         ChunkKind::Common => None,
       })
       .collect::<FxHashMap<ModuleIdx, ChunkIdx>>();
-    for (&module_idx, _entry_points) in self
-      .link_output
-      .entries
-      .iter()
-      .filter(|(_, entries)| entries.iter().any(|e| e.kind.is_user_defined()))
-    {
-      let Some(entry_chunk_idx) = chunk_graph.module_to_chunk[module_idx] else {
+    for (entry_chunk_idx, chunk) in chunk_graph.chunk_table.iter_enumerated() {
+      let ChunkKind::EntryPoint { meta, module: module_idx, .. } = chunk.kind else {
         continue;
       };
+      if !meta.intersects(ChunkMeta::UserDefinedEntry | ChunkMeta::EmittedChunk) {
+        continue;
+      }
+      let mut reached = FxHashSet::default();
       let mut q = VecDeque::from_iter([module_idx]);
       let mut visited = FxHashSet::default();
       while let Some(cur) = q.pop_front() {
@@ -344,13 +431,20 @@ impl GenerateStage<'_> {
         for dep_idx in module.import_records.iter().filter_map(|r| r.resolved_module) {
           // Can't put it at the beginning of the loop,
           if let Some(chunk_idx) = dynamic_entry_modules.get(&dep_idx) {
-            ret.entry(entry_chunk_idx).or_default().insert(*chunk_idx);
+            reached.insert(*chunk_idx);
           }
           q.push_back(dep_idx);
         }
       }
+      if reached.is_empty() {
+        continue;
+      }
+      if let Some(host_chunk_idx) = chunk_graph.module_to_chunk[module_idx] {
+        by_host_chunk.entry(host_chunk_idx).or_default().extend(reached.iter().copied());
+      }
+      by_entry_chunk.insert(entry_chunk_idx, reached);
     }
-    ret
+    ReachedDynamicEntries { by_host_chunk, by_entry_chunk }
   }
 
   /// Tries to insert common modules into existing entry chunks instead of creating new common chunks.
@@ -358,15 +452,18 @@ impl GenerateStage<'_> {
   /// This optimization reduces the total number of chunks by merging shared modules into an appropriate
   /// entry chunk when possible. The function iterates through pending common chunks and either:
   /// 1. Merges modules into an existing entry chunk if safe to do so
-  /// 2. Creates a new common chunk if no suitable merge target is found
+  /// 2. Skips a re-export whose required chunk already loads before it
+  /// 3. Creates a new common chunk for the remaining modules
   pub(super) fn try_insert_common_module_to_exist_chunk(
-    &self,
+    &mut self,
     chunk_graph: &mut ChunkGraph,
     bits_to_chunk: &mut FxHashMap<BitSet, ChunkIdx>,
     input_base: &ArcStr,
     temp_chunk_graph: &mut ChunkOptimizationGraph,
+    dynamic_entry_merge_targets: &mut FxHashSet<ChunkIdx>,
+    used_symbol_refs: UsedSymbolRefsView<'_>,
   ) {
-    let static_entry_chunk_reference: FxHashMap<ChunkIdx, FxHashSet<ChunkIdx>> =
+    let reached_dynamic_entries =
       self.construct_static_entry_to_reached_dynamic_entries_map(chunk_graph);
 
     // Calculate on demand to avoid add a new field on each NormalModule.
@@ -409,51 +506,287 @@ impl GenerateStage<'_> {
         let merge_target = self
           .try_insert_into_existing_chunk(
             &chunk_idxs,
-            &static_entry_chunk_reference,
+            &reached_dynamic_entries,
             chunk_graph,
             &dynamic_entry_to_dynamic_importers,
             temp_chunk,
             temp_chunk_graph,
           )
-          .filter(|_| !self.prefers_inline_common_chunk(&temp_chunk.modules));
+          .filter(|_| !self.prefers_inline_with_dynamic_entries(&temp_chunk.modules));
 
         Some((bits.clone(), *temp_chunk_idx, chunk_idxs, merge_target))
       })
       .collect();
 
     // Second pass: apply chunk assignments
-    for (bits, temp_chunk_idx, chunk_idxs, merge_target) in assignments {
-      // Check if merging would create a circular dependency
-      let merge_target = match merge_target {
-        Some(target_chunk_idx)
-          if temp_chunk_graph
-            .would_create_circular_dependency(temp_chunk_idx, target_chunk_idx) =>
+    let can_skip_reexport_chunks = self.options.input.len() > 1
+      && self.options.has_manual_code_splitting_groups()
+      && self.options.inline_common_chunks.is_none()
+      && !self.options.is_strict_execution_order_enabled();
+    let pending_entry_merge_targets = if can_skip_reexport_chunks {
+      assignments.iter().filter_map(|(_, _, _, target)| *target).collect()
+    } else {
+      FxHashSet::default()
+    };
+    // Strict execution order keeps the order through its wrappers.
+    let order_inputs = (!self.options.is_strict_execution_order_enabled()
+      && assignments.iter().any(|(_, _, _, target)| target.is_some()))
+    .then(|| self.merge_order_inputs());
+    let mut order_check = order_inputs.as_ref().map(MergeOrderCheck::new);
+    // A dynamic entry that only the target reaches loads after the target has run, so the merged
+    // modules ran before any of its modules.
+    let loads_after = |entry_chunk_idx: ChunkIdx, target_chunk_idx: ChunkIdx| {
+      reached_dynamic_entries
+        .by_host_chunk
+        .get(&target_chunk_idx)
+        .is_some_and(|reached| reached.contains(&entry_chunk_idx))
+        && !reached_dynamic_entries.by_entry_chunk.iter().any(|(other_chunk_idx, reached)| {
+          *other_chunk_idx != target_chunk_idx && reached.contains(&entry_chunk_idx)
+        })
+    };
+    let order_entry_bits = |chunk_idxs: &[ChunkIdx], target_chunk_idx: ChunkIdx| -> Vec<usize> {
+      chunk_idxs
+        .iter()
+        .filter(|&&chunk_idx| !loads_after(chunk_idx, target_chunk_idx))
+        .map(|chunk_idx| chunk_idx.index())
+        .collect()
+    };
+    // A merge that would run a module late waits, because the chunk that it would run after can
+    // merge into the same target later in the round. A merge that would close a cycle waits while a
+    // merge into the same target waits. When a round merges nothing, the merges that
+    // still wait for one target are checked as one merge, since each can wait for another. Those
+    // that keep the order together merge, and the chunks of the others are created.
+    let mut pending = assignments;
+    let mut holds_back_late_merges = true;
+    let mut joint_merges: FxHashSet<ChunkIdx> = FxHashSet::default();
+    loop {
+      let mut merged = false;
+      let mut held_back = vec![];
+      for (bits, temp_chunk_idx, chunk_idxs, merge_target) in pending {
+        // Check if merging would create a circular dependency
+        let mut merge_target = match merge_target {
+          Some(target_chunk_idx)
+            if temp_chunk_graph
+              .would_create_circular_dependency(temp_chunk_idx, target_chunk_idx) =>
+          {
+            // A chunk that waits to merge into the same target can be the one that closes the
+            // cycle, and its merge removes it. So this merge waits too.
+            if holds_back_late_merges
+              && held_back.iter().any(|(_, _, _, held_target)| *held_target == merge_target)
+            {
+              held_back.push((bits, temp_chunk_idx, chunk_idxs, merge_target));
+              continue;
+            }
+            // Skip merge if it would create a circular dependency
+            None
+          }
+          other => other,
+        };
+        if let Some(target_chunk_idx) = merge_target
+          && !joint_merges.contains(&temp_chunk_idx)
+          && let Some(order_check) = &mut order_check
         {
-          // Skip merge if it would create a circular dependency
-          None
+          let entry_bits = order_entry_bits(&chunk_idxs, target_chunk_idx);
+          if self.merge_runs_modules_late(
+            order_check,
+            temp_chunk_graph,
+            ChunkMerge {
+              source: temp_chunk_idx,
+              target: target_chunk_idx,
+              entry_bits: &entry_bits,
+              co_merged: &[],
+            },
+          ) {
+            if holds_back_late_merges {
+              held_back.push((bits, temp_chunk_idx, chunk_idxs, merge_target));
+              continue;
+            }
+            merge_target = None;
+          }
         }
-        other => other,
-      };
 
-      let temp_modules = &temp_chunk_graph.chunks[temp_chunk_idx].modules;
-      match self.assign_modules_to_chunk(
-        merge_target,
-        &chunk_idxs,
-        temp_modules,
-        &bits,
-        chunk_graph,
-        bits_to_chunk,
-        input_base,
-      ) {
-        ChunkAssignment::Merged(target_chunk_idx) => {
-          // Merge chunk dependencies immediately after successful merge
-          temp_chunk_graph.merge_chunk_dependencies(target_chunk_idx, temp_chunk_idx);
+        let temp_modules = &temp_chunk_graph.chunks[temp_chunk_idx].modules;
+        if merge_target.is_none()
+          && can_skip_reexport_chunks
+          && let [forwarder_idx] = *temp_modules.as_slice()
+          && let Some(owner) = self.find_redundant_reexport_target(
+            forwarder_idx,
+            &bits,
+            chunk_graph,
+            &pending_entry_merge_targets,
+            used_symbol_refs,
+          )
+          && let Some(owner_temp_idx) = temp_chunk_graph.to_temp_idx(owner)
+          && !temp_chunk_graph.is_reachable(owner_temp_idx, temp_chunk_idx)
+        {
+          continue;
         }
-        ChunkAssignment::Created(new_chunk_id) => {
-          temp_chunk_graph.register_chunk_graph_index(new_chunk_id, temp_chunk_idx);
+        match self.assign_modules_to_chunk(
+          merge_target,
+          &chunk_idxs,
+          temp_modules,
+          &bits,
+          chunk_graph,
+          bits_to_chunk,
+          input_base,
+        ) {
+          ChunkAssignment::Merged(target_chunk_idx) => {
+            // Merge chunk dependencies immediately after successful merge
+            temp_chunk_graph.merge_chunk_dependencies(target_chunk_idx, temp_chunk_idx);
+            merged = true;
+            // The merged modules can make the chunk of a dynamic entry export bindings that its
+            // entry module does not export. `find_leaking_dynamic_entry_namespaces` checks it.
+            if is_pure_dynamic_entry_chunk(&chunk_graph.chunk_table[target_chunk_idx]) {
+              dynamic_entry_merge_targets.insert(target_chunk_idx);
+            }
+          }
+          ChunkAssignment::Created(new_chunk_id) => {
+            temp_chunk_graph.register_chunk_graph_index(new_chunk_id, temp_chunk_idx);
+          }
         }
       }
+      if held_back.is_empty() {
+        break;
+      }
+      if !merged && let Some(order_check) = &mut order_check {
+        let mut by_target: FxIndexMap<ChunkIdx, Vec<(ChunkIdx, Vec<usize>)>> =
+          FxIndexMap::default();
+        for (_, temp_chunk_idx, chunk_idxs, merge_target) in &held_back {
+          if let Some(target_chunk_idx) = *merge_target {
+            let entry_bits = order_entry_bits(chunk_idxs, target_chunk_idx);
+            by_target.entry(target_chunk_idx).or_default().push((*temp_chunk_idx, entry_bits));
+          }
+        }
+        for (target_chunk_idx, mut group) in by_target {
+          // Drop the merges that break the order even with the others, until the rest agree.
+          loop {
+            let sources: Vec<ChunkIdx> = group.iter().map(|(source, _)| *source).collect();
+            let before = group.len();
+            group.retain(|(source, entry_bits)| {
+              let co_merged: Vec<ChunkIdx> =
+                sources.iter().copied().filter(|other| other != source).collect();
+              !self.merge_runs_modules_late(
+                order_check,
+                temp_chunk_graph,
+                ChunkMerge {
+                  source: *source,
+                  target: target_chunk_idx,
+                  entry_bits,
+                  co_merged: &co_merged,
+                },
+              )
+            });
+            if group.len() == before || group.len() < 2 {
+              break;
+            }
+          }
+          if group.len() >= 2 {
+            joint_merges.extend(group.into_iter().map(|(source, _)| source));
+          }
+        }
+      }
+      holds_back_late_merges = merged;
+      pending = held_back;
     }
+  }
+
+  /// A bare re-export needs no chunk if all its importers already load its
+  /// only effectful chunk before they would load the re-export.
+  /// See internal-docs/code-splitting/implementation.md#common-module-merging-try_insert_common_module_to_exist_chunk.
+  fn find_redundant_reexport_target(
+    &mut self,
+    module_idx: ModuleIdx,
+    bits: &BitSet,
+    chunk_graph: &ChunkGraph,
+    pending_entry_merge_targets: &FxHashSet<ChunkIdx>,
+    used_symbol_refs: UsedSymbolRefsView<'_>,
+  ) -> Option<ChunkIdx> {
+    let module = self.link_output.module_table[module_idx].as_normal()?;
+    let meta = &self.link_output.metas[module_idx];
+    let program = self.ast_table[module_idx].as_mut()?.program();
+    if self.link_output.entries.contains_key(&module_idx)
+      || !module.exports_kind.is_esm()
+      || matches!(module.side_effects, DeterminedSideEffects::NoTreeshake)
+      || !meta.wrap_kind().is_none()
+      || meta.has_dynamic_exports
+      || !meta.module_namespace_included_reason.is_empty()
+      || !meta.execution_dependencies.is_empty()
+      || !meta.shimmed_missing_exports.is_empty()
+      || !meta.depended_runtime_helper.is_empty()
+      || meta.has_side_effectful_runtime_dep
+      || module.importers_idx.is_empty()
+      || meta.canonical_exports(false).any(|(_, export)| {
+        self.link_output.symbol_db.canonical_ref_for(export.symbol_ref).owner == module_idx
+      })
+      || !program.directives.is_empty()
+      || program.comments.iter().any(Comment::is_legal)
+      || !is_reexport_body(&program.body)
+    {
+      return None;
+    }
+
+    let mut owner = None;
+    for rec in &module.import_records {
+      let importee_idx = rec.resolved_module?;
+      let importee = self.link_output.module_table[importee_idx].as_normal()?;
+      let importee_meta = &self.link_output.metas[importee_idx];
+      if !importee.exports_kind.is_esm()
+        || !importee_meta.wrap_kind().is_none()
+        || importee_meta.has_dynamic_exports
+      {
+        return None;
+      }
+      if !importee.side_effects.has_side_effects() {
+        continue;
+      }
+
+      let importee_chunk_idx = chunk_graph.module_to_chunk[importee_idx]?;
+      let importee_chunk = &chunk_graph.chunk_table[importee_chunk_idx];
+      if !matches!(importee_chunk.kind, ChunkKind::Common)
+        || importee_chunk.chunk_reason_type.group_index().is_none()
+        || &importee_chunk.bits != bits
+        || importee.exec_order >= module.exec_order
+        || owner.is_some_and(|other| other != importee_chunk_idx)
+      {
+        return None;
+      }
+      owner = Some(importee_chunk_idx);
+    }
+    let owner = owner?;
+    if chunk_graph.chunk_table[owner]
+      .modules
+      .iter()
+      .any(|module_idx| self.link_output.entries.contains_key(module_idx))
+    {
+      return None;
+    }
+
+    // With a single source import target, removing its rank does not permute
+    // the remaining imports. The already imported group has an earlier exec_order.
+    module
+      .importers_idx
+      .iter()
+      .all(|&importer_idx| {
+        let Some(importer_chunk_idx) = chunk_graph.module_to_chunk[importer_idx] else {
+          return false;
+        };
+        let importer_chunk = &chunk_graph.chunk_table[importer_chunk_idx];
+        importer_chunk.user_defined_entry_module_idx() == Some(importer_idx)
+          && importer_chunk.modules.as_slice() == [importer_idx]
+          && !pending_entry_merge_targets.contains(&importer_chunk_idx)
+          && self.link_output.module_table[importer_idx].as_normal().is_some_and(|importer| {
+            importer.import_records.iter().all(|record| {
+              record.kind == ImportKind::Import && record.resolved_module == Some(module_idx)
+            })
+          })
+          && self.imports_chunk_via_included_reference(
+            importer_idx,
+            owner,
+            chunk_graph,
+            used_symbol_refs,
+          )
+      })
+      .then_some(owner)
   }
 
   /// Assigns modules to either an existing entry chunk or a new common chunk.
@@ -570,7 +903,7 @@ impl GenerateStage<'_> {
   fn try_insert_into_existing_chunk(
     &self,
     chunk_idxs: &[ChunkIdx],
-    entry_chunk_reference: &FxHashMap<ChunkIdx, FxHashSet<ChunkIdx>>,
+    reached_dynamic_entries: &ReachedDynamicEntries,
     chunk_graph: &ChunkGraph,
     dynamic_entry_to_dynamic_importers: &FxHashMap<ModuleIdx, FxHashSet<ModuleIdx>>,
     info: &ChunkCandidate,
@@ -597,12 +930,20 @@ impl GenerateStage<'_> {
     }
     let user_defined_entry_modules = Self::collect_entry_modules(&user_defined_entry, chunk_graph)?;
 
-    let merged_user_defined_chunk =
-      Self::find_merge_target(&user_defined_entry, &user_defined_entry_modules, module_table);
+    let merged_user_defined_chunk = Self::find_merge_target(
+      &user_defined_entry,
+      &user_defined_entry_modules,
+      module_table,
+      linking_infos,
+    );
     if user_defined_entry.is_empty() {
       let dynamic_chunk_entry_modules = Self::collect_entry_modules(&dynamic_entry, chunk_graph)?;
-      let target_chunk_idx =
-        Self::find_merge_target(&dynamic_entry, &dynamic_chunk_entry_modules, module_table)?;
+      let target_chunk_idx = Self::find_merge_target(
+        &dynamic_entry,
+        &dynamic_chunk_entry_modules,
+        module_table,
+        linking_infos,
+      )?;
       // Cyclic-merge export-pollution guard for `find_merge_target`.
       //
       // `find_merge_target` accepts any candidate whose entry module is
@@ -635,7 +976,7 @@ impl GenerateStage<'_> {
     } else {
       let chunk_idx = merged_user_defined_chunk?;
       let chunk = &chunk_graph.chunk_table[chunk_idx];
-      let reached_dynamic_chunk = entry_chunk_reference.get(&chunk_idx);
+      let reached_dynamic_chunk = reached_dynamic_entries.by_host_chunk.get(&chunk_idx);
       // Check if all dynamic entry chunks are reachable from the merged user-defined entry chunk.
       // If not, we cannot merge the shared modules into the user-defined entry chunk because
       // the dynamic entries would not be able to access the shared modules.
@@ -662,10 +1003,11 @@ impl GenerateStage<'_> {
         // dynamic entries (directly or transitively via dynamic import).
         // If yes, merging would leak `chunk_idx`'s side effects into that
         // other entry's dynamic load.
-        let leak_possible = entry_chunk_reference.iter().any(|(other_entry_chunk_idx, reached)| {
-          *other_entry_chunk_idx != chunk_idx
-            && dynamic_entry.iter().any(|dyn_idx| reached.contains(dyn_idx))
-        });
+        let leak_possible =
+          reached_dynamic_entries.by_entry_chunk.iter().any(|(other_entry_chunk_idx, reached)| {
+            *other_entry_chunk_idx != chunk_idx
+              && dynamic_entry.iter().any(|dyn_idx| reached.contains(dyn_idx))
+          });
         if leak_possible {
           return None;
         }
@@ -763,17 +1105,21 @@ impl GenerateStage<'_> {
   }
 
   /// Finds a chunk that can serve as the merge target for all entries.
-  /// A chunk can be the merge target if its entry module is imported by or equal to all other entry modules.
+  /// A chunk can be the merge target if its entry module is equal to, or imported and loaded by,
+  /// all other entry modules. An importer that only reads bindings re-exported by a
+  /// side-effect-free entry does not load it, so that entry's chunk is not one it already fetches.
   fn find_merge_target(
     chunk_indices: &[ChunkIdx],
     entry_modules: &[ModuleIdx],
     module_table: &ModuleTable,
+    linking_infos: &LinkingMetadataVec,
   ) -> Option<ChunkIdx> {
     chunk_indices.iter().zip(entry_modules.iter()).find_map(|(chunk_idx, entry_module_idx)| {
       let module = module_table[*entry_module_idx].as_normal().expect("Should be normal module");
       let can_merge = entry_modules.iter().all(|other_entry_module_idx| {
         *entry_module_idx == *other_entry_module_idx
-          || module.importers_idx.contains(other_entry_module_idx)
+          || (module.importers_idx.contains(other_entry_module_idx)
+            && linking_infos[*other_entry_module_idx].load_dependencies.contains(entry_module_idx))
       });
       can_merge.then_some(*chunk_idx)
     })
@@ -795,10 +1141,84 @@ impl GenerateStage<'_> {
         || linking_infos[module_idx].canonical_exports(false).next().is_some())
   }
 
+  /// The bindings that modules in other chunks import from each chunk, predicted from the imports
+  /// of the modules instead of the cross-chunk link pass: the canonical symbols of named imports
+  /// and re-exports, the exports of modules read through a namespace import, the wrappers
+  /// (`require_*`, `init_*`) of imported or required wrapped modules, and the exports of entry
+  /// modules, which their entry chunks re-export.
+  fn bindings_imported_from_other_chunks(
+    &self,
+    chunk_graph: &ChunkGraph,
+  ) -> IndexVec<ChunkIdx, FxHashSet<SymbolRef>> {
+    let symbol_db = &self.link_output.symbol_db;
+    let metas = &self.link_output.metas;
+    let mut imported_bindings = index_vec![FxHashSet::default(); chunk_graph.chunk_table.len()];
+    let mut add = |symbol_ref: SymbolRef, reading_chunk_idx: Option<ChunkIdx>| {
+      let symbol_ref = symbol_db.canonical_ref_for(symbol_ref);
+      if let Some(owner_chunk_idx) = chunk_graph.module_to_chunk[symbol_ref.owner]
+        && reading_chunk_idx.is_some_and(|chunk_idx| chunk_idx != owner_chunk_idx)
+      {
+        imported_bindings[owner_chunk_idx].insert(symbol_ref);
+      }
+    };
+    for module in self.link_output.module_table.modules.iter().filter_map(Module::as_normal) {
+      let chunk_idx = chunk_graph.module_to_chunk[module.idx];
+      if chunk_idx.is_none() {
+        continue;
+      }
+      for (&local_ref, named_import) in &module.named_imports {
+        add(local_ref, chunk_idx);
+        // A namespace import reads the exports of the importee through member accesses in this
+        // chunk, or through the namespace object in the chunk of the importee.
+        if matches!(named_import.imported, Specifier::Star)
+          && let Some(importee_idx) = module.import_records[named_import.record_idx].resolved_module
+        {
+          for (_, export) in metas[importee_idx].canonical_exports(true) {
+            add(export.symbol_ref, chunk_idx);
+            add(export.symbol_ref, chunk_graph.module_to_chunk[importee_idx]);
+          }
+        }
+      }
+      for record in &module.import_records {
+        if matches!(record.kind, ImportKind::Import | ImportKind::Require)
+          && let Some(wrapper_ref) =
+            record.resolved_module.and_then(|importee_idx| metas[importee_idx].wrapper_ref)
+        {
+          add(wrapper_ref, chunk_idx);
+        }
+      }
+      if self.link_output.entries.contains_key(&module.idx) {
+        for (_, export) in metas[module.idx].canonical_exports(true) {
+          add(export.symbol_ref, chunk_idx);
+        }
+      }
+    }
+    imported_bindings
+  }
+
+  /// Whether `module` can be the facade of the chunk `chunk_idx`, as in Rollup's
+  /// `canModuleBeFacade`: other chunks import from the chunk only bindings that `module` exports.
+  /// The runtime is placed later, and the folded chunk keeps the reason of the group
+  /// (`CommonChunkMerge::inherit_group`), so the runtime does not move into it for other consumers.
+  /// See internal-docs/code-splitting/implementation.md.
+  fn can_module_be_facade(
+    &self,
+    module: ModuleIdx,
+    chunk_idx: ChunkIdx,
+    imported_bindings: &IndexVec<ChunkIdx, FxHashSet<SymbolRef>>,
+  ) -> bool {
+    let symbol_db = &self.link_output.symbol_db;
+    let exports: FxHashSet<SymbolRef> = self.link_output.metas[module]
+      .canonical_exports(true)
+      .map(|(_, export)| symbol_db.canonical_ref_for(export.symbol_ref))
+      .collect();
+    imported_bindings[chunk_idx].iter().all(|symbol_ref| exports.contains(symbol_ref))
+  }
+
   /// Finds empty dynamic entry chunks that should be merged with their target common chunks.
   /// Returns a tuple of (facade_eliminations, common_chunk_merges, emitted_chunk_groups).
   fn find_facade_chunk_merge_ops(
-    &self,
+    &mut self,
     chunk_graph: &ChunkGraph,
     temp_chunk_opt_graph: &ChunkOptimizationGraph,
   ) -> (Vec<FacadeChunkElimination>, Vec<CommonChunkMerge>, FxHashMap<ChunkIdx, Vec<ChunkIdx>>) {
@@ -807,16 +1227,24 @@ impl GenerateStage<'_> {
     let mut emitted_chunk_groups: FxHashMap<ChunkIdx, Vec<ChunkIdx>> = FxHashMap::default();
     let temp_runtime_chunk_idx = chunk_graph.module_to_chunk[self.link_output.runtime.id()]
       .and_then(|idx| temp_chunk_opt_graph.to_temp_idx(idx));
+    let mut imported_bindings = None;
+    let module_table = &self.link_output.module_table;
+    let layout_sensitive = StmtInfoMeta::ImportMeta
+      | StmtInfoMeta::NonStaticDynamicImport
+      | StmtInfoMeta::HasDummyRecord;
     for (from_chunk_idx, chunk) in chunk_graph.chunk_table.iter_enumerated() {
-      let ChunkKind::EntryPoint { meta, bit: _, module } = chunk.kind else {
+      let ChunkKind::EntryPoint { meta, module } = chunk.kind else {
         continue;
       };
       let is_emitted_entry_chunk = if meta.contains(ChunkMeta::EmittedChunk) {
-        if matches!(chunk.preserve_entry_signature, Some(PreserveEntrySignatures::AllowExtension)) {
+        if matches!(chunk.preserve_entry_signature, Some(PreserveEntrySignatures::AllowExtension))
+          && chunk.file_name.is_none()
+        {
           true
         } else {
-          // If an emitted chunk has other `preserveEntrySignatures` values, we can't optimize it.
-          // The facade chunk needs to be preserved.
+          // If an emitted chunk has other `preserveEntrySignatures` values or an explicit
+          // `fileName`, we can't optimize it. The facade chunk needs to be preserved.
+          // See internal-docs/code-splitting/implementation.md.
           continue;
         }
       } else {
@@ -830,6 +1258,10 @@ impl GenerateStage<'_> {
         continue;
       };
       let target_chunk = &chunk_graph.chunk_table[target_chunk_idx];
+      let is_target_manual_chunk = matches!(
+        target_chunk.chunk_reason_type.as_ref(),
+        ChunkReasonType::ManualCodeSplitting { .. }
+      );
 
       if meta.intersects(ChunkMeta::UserDefinedEntry) {
         if matches!(target_chunk.kind, ChunkKind::Common) {
@@ -857,6 +1289,43 @@ impl GenerateStage<'_> {
             && match chunk.preserve_entry_signature {
               Some(PreserveEntrySignatures::Strict) => {
                 self.can_merge_without_changing_entry_signature(chunk, &target_chunk.modules)
+                  || (meta.is_pure_user_defined_entry()
+                    && !is_target_manual_chunk
+                    && self.options.format.is_esm()
+                    && !self.options.is_strict_execution_order_enabled()
+                    && target_chunk.bits.index_of_one().map(ChunkIdx::from_raw).all(|peer| {
+                      peer == from_chunk_idx
+                        || chunk_graph.chunk_table[peer]
+                          .user_defined_entry_module(module_table)
+                          .filter(|m| !m.import_records.is_empty())
+                          .filter(|m| {
+                            m.import_records.iter().all(|r| r.resolved_module == Some(module))
+                          })
+                          .and_then(|m| self.ast_table[m.idx].as_mut())
+                          .is_some_and(|ast| is_reexport_body(&ast.program().body))
+                    })
+                    && target_chunk.modules.iter().all(|&idx| {
+                      let meta = &self.link_output.metas[idx];
+                      meta.wrap_kind().is_none()
+                        && !meta.has_dynamic_exports
+                        && module_table[idx].import_records().iter().all(|rec| {
+                          rec.resolved_module.map_or(!rec.kind.is_static(), |dep| {
+                            !module_table[dep].is_external()
+                              && (!rec.kind.is_static()
+                                || chunk_graph.module_to_chunk[dep] == Some(target_chunk_idx))
+                          })
+                        })
+                        && !meta.stmt_info_included.index_of_one().any(|stmt| {
+                          self.link_output.stmt_infos[idx][stmt].meta.intersects(layout_sensitive)
+                        })
+                    })
+                    && self.can_module_be_facade(
+                      module,
+                      target_chunk_idx,
+                      imported_bindings.get_or_insert_with(|| {
+                        self.bindings_imported_from_other_chunks(chunk_graph)
+                      }),
+                    ))
               }
               _ => true,
             };
@@ -866,30 +1335,47 @@ impl GenerateStage<'_> {
             common_chunk_merges.push(CommonChunkMerge {
               from_chunk_idx: target_chunk_idx,
               to_chunk_idx: from_chunk_idx,
+              inherit_group: false,
             });
           }
         }
         continue;
       }
 
-      let is_target_manual_chunk = matches!(
-        target_chunk.chunk_reason_type.as_ref(),
-        ChunkReasonType::ManualCodeSplitting { .. }
-      );
-      let is_target_pure_user_entry_chunk = matches!(target_chunk.kind, ChunkKind::EntryPoint { meta, bit: _, module: _ } if meta.is_pure_user_defined_entry());
+      let is_target_pure_user_entry_chunk = matches!(target_chunk.kind, ChunkKind::EntryPoint { meta, module: _ } if meta.is_pure_user_defined_entry());
       let is_target_common_chunk = matches!(target_chunk.kind, ChunkKind::Common);
-      // Five optimization scenarios (scenario 1 is handled above for user-defined entries):
+      // Six optimization scenarios (scenario 1 is handled above for user-defined entries):
       // 1. User-defined facade entry chunk merged with common chunk
       //    → Common chunk modules are moved into the entry chunk (handled above)
       // 2. Emitted chunk (AllowExtension) merged into manual code splitting group
       //    → Group by target chunk to detect export name conflicts before merging
-      // 3. Dynamic entry chunk merged into manual code splitting group
+      // 3. Dynamic entry chunk targeting a manual code splitting group with no other entry module,
+      //    from which other chunks import only exports of the entry module
+      //    → Group modules are moved into the entry chunk, which keeps the group's name
+      // 4. Dynamic entry chunk merged into any other manual code splitting group
       //    → Directly merge, the facade chunk can be removed
-      // 4. Dynamic entry chunk merged into user-defined entry chunk
+      // 5. Dynamic entry chunk merged into user-defined entry chunk
       //    → Directly merge, the facade chunk can be removed
-      // 5. Dynamic entry chunk merged into common chunk
+      // 6. Dynamic entry chunk merged into common chunk
       //    → Directly merge, the facade chunk can be removed
-      if is_target_manual_chunk && is_emitted_entry_chunk {
+      if is_target_manual_chunk
+        && !is_emitted_entry_chunk
+        && !target_chunk.modules.iter().any(|&module_idx| {
+          module_idx != module && self.link_output.entries.contains_key(&module_idx)
+        })
+        && self.can_module_be_facade(
+          module,
+          target_chunk_idx,
+          imported_bindings
+            .get_or_insert_with(|| self.bindings_imported_from_other_chunks(chunk_graph)),
+        )
+      {
+        common_chunk_merges.push(CommonChunkMerge {
+          from_chunk_idx: target_chunk_idx,
+          to_chunk_idx: from_chunk_idx,
+          inherit_group: true,
+        });
+      } else if is_target_manual_chunk && is_emitted_entry_chunk {
         emitted_chunk_groups.entry(target_chunk_idx).or_default().push(from_chunk_idx);
       } else if !is_emitted_entry_chunk {
         // Check if merging would create a circular dependency.
@@ -994,7 +1480,7 @@ impl GenerateStage<'_> {
     module_is_assigned: &mut IndexBitSet<ModuleIdx>,
     temp_chunk_opt_graph: &ChunkOptimizationGraph,
     used_symbol_refs_builder: &mut UsedSymbolRefsBuilder,
-  ) {
+  ) -> Option<FxHashSet<ChunkIdx>> {
     // Find empty dynamic entry chunks that should be merged with their target common chunks
     let (mut facade_eliminations, common_chunk_merges, emitted_chunk_groups) =
       self.find_facade_chunk_merge_ops(chunk_graph, temp_chunk_opt_graph);
@@ -1003,7 +1489,7 @@ impl GenerateStage<'_> {
       && common_chunk_merges.is_empty()
       && emitted_chunk_groups.is_empty()
     {
-      return;
+      return None;
     }
 
     self.resolve_emitted_chunk_group_conflicts(
@@ -1018,7 +1504,6 @@ impl GenerateStage<'_> {
         used_symbol_refs_builder,
       );
     }
-
     let mut runtime_dependent_chunks = FxHashSet::default();
 
     self.replay_link_stage_inclusion(used_symbol_refs_builder, |context| {
@@ -1112,21 +1597,20 @@ impl GenerateStage<'_> {
       chunk_graph,
       input_base,
     );
-    self.try_merge_runtime_chunk(
-      chunk_graph,
-      Some(&runtime_dependent_chunks),
-      RuntimeMergeCascade::Full,
-    );
+    Some(runtime_dependent_chunks)
   }
 
   /// Merge the standalone runtime chunk into a safe existing host. Prefer a
   /// live chunk with the runtime's bitset to preserve pre-existing layouts;
   /// otherwise use a runtime consumer that dominates all other consumers.
+  /// Every host of the full cascade must also keep the evaluation order of the
+  /// chunks that import it (`runtime_host_keeps_evaluation_order`).
   pub(super) fn try_merge_runtime_chunk(
     &self,
     chunk_graph: &mut ChunkGraph,
     additional_runtime_consumers: Option<&FxHashSet<ChunkIdx>>,
     cascade: RuntimeMergeCascade,
+    used_symbol_refs_builder: &UsedSymbolRefsBuilder,
   ) {
     // `experimentalInlineCommonChunks` registers registry demand on the files that read records
     // after every merge proof below has run, so a merged runtime could end up imported by files
@@ -1154,8 +1638,18 @@ impl GenerateStage<'_> {
     if runtime_chunk.modules.len() != 1 || runtime_chunk.modules[0] != runtime_module_idx {
       return;
     }
-    let runtime_chunk_bits = runtime_chunk.bits.clone();
-
+    // `runtime_host_keeps_evaluation_order` needs the chunk `exec_order` of the standalone layout.
+    // `generate_chunks` assigns the orders after this merge, so assign them here first. Both calls
+    // run again on the final layout. The strict path and the post-order-lowering fold skip the
+    // check, so they keep their orders.
+    if cascade == RuntimeMergeCascade::Full && !self.options.is_strict_execution_order_enabled() {
+      chunk_graph.sort_chunk_modules(self.link_output, self.options);
+      self.assign_chunk_exec_orders(chunk_graph);
+    }
+    let runtime_chunk = &chunk_graph.chunk_table[runtime_chunk_idx];
+    // The predicted import edges for `runtime_host_keeps_evaluation_order`. The cascade calculates
+    // them at most once, and only for a common chunk host.
+    let mut import_edges = None;
     let consumer_chunks = self.collect_runtime_consumer_chunks(
       chunk_graph,
       runtime_chunk_idx,
@@ -1163,51 +1657,164 @@ impl GenerateStage<'_> {
       additional_runtime_consumers,
     );
     let single_consumer = self.find_single_runtime_consumer(&consumer_chunks);
-    let target_chunk_idx = match cascade {
-      RuntimeMergeCascade::SingleConsumerOnly => single_consumer,
-      RuntimeMergeCascade::Full => single_consumer
-        .or_else(|| {
-          self.find_single_runtime_bitset_host(
+    // `host_bits` are the entry bits that the merge adds to the host.
+    let (target_chunk_idx, host_bits) = match (cascade, single_consumer) {
+      // A sole-consumer host already has exact bits: the runtime becomes internal to it, so nobody
+      // else loads it through this chunk. The post-order-lowering standalone runtime chunk carries
+      // synthetic all-live-union bits (minted as a universal source), and folding those in would
+      // widen the host's bits — visible through bits-derived chunk names.
+      (RuntimeMergeCascade::SingleConsumerOnly, _) => (single_consumer, None),
+      // `runtime_bits_covering_consumers` returns the runtime bits plus some bits of the sole
+      // consumer. The host already has the bits of the consumer, so the runtime bits are sufficient.
+      (RuntimeMergeCascade::Full, Some(consumer)) => {
+        let host = Some(consumer).filter(|&consumer| {
+          self.runtime_host_keeps_evaluation_order(
+            chunk_graph,
+            consumer,
+            runtime_chunk_idx,
+            used_symbol_refs_builder,
+            &mut import_edges,
+          )
+        });
+        (host, Some(runtime_chunk.bits.clone()))
+      }
+      (RuntimeMergeCascade::Full, None) => {
+        let chunk_graph = &*chunk_graph;
+        let every_static_import = LazyCell::new(|| {
+          StaticChunkReachability::new(chunk_graph, |module_idx, targets| {
+            Self::push_static_import_targets(module_table, module_idx, targets);
+          })
+        });
+        let kept_static_imports = LazyCell::new(|| {
+          StaticChunkReachability::new(chunk_graph, |module_idx, targets| {
+            self.push_kept_static_importees(module_idx, targets);
+          })
+        });
+        // The two checks below can both need the late entries. `late_entries` keeps them, so the
+        // cascade calculates them at most once.
+        let mut late_entries = None;
+        let runtime_chunk_bits = self.runtime_bits_covering_consumers(
+          chunk_graph,
+          &runtime_chunk.bits,
+          &consumer_chunks,
+          &mut late_entries,
+        );
+        // When `find_single_runtime_bitset_host` finds a host, no other live chunk has these bits.
+        // Then `find_runtime_bitset_host` can only find the same host. So the order check runs only
+        // on the first host that the two searches find.
+        let target_chunk_idx = self
+          .find_single_runtime_bitset_host(
             chunk_graph,
             runtime_chunk_idx,
             &runtime_chunk_bits,
             &consumer_chunks,
-            module_table,
+            &every_static_import,
           )
-        })
-        .or_else(|| {
-          self.find_runtime_bitset_host(
-            chunk_graph,
-            runtime_chunk_idx,
-            &runtime_chunk_bits,
-            &consumer_chunks,
-            module_table,
-          )
-        })
-        .or_else(|| {
-          Self::find_consumer_dominator(&consumer_chunks, chunk_graph, module_table).filter(
-            |&target_chunk_idx| {
-              Self::runtime_merge_target_is_allowed(chunk_graph, target_chunk_idx)
-                && self.runtime_target_is_tla_safe(chunk_graph, target_chunk_idx, &consumer_chunks)
-                && self.runtime_merge_preserves_target_signature(
-                  chunk_graph,
-                  target_chunk_idx,
-                  &consumer_chunks,
-                )
-                && !Self::runtime_target_would_create_static_cycle(
-                  target_chunk_idx,
-                  &consumer_chunks,
-                  chunk_graph,
-                  module_table,
-                )
-            },
-          )
-        }),
+          .or_else(|| {
+            self.find_runtime_bitset_host(
+              chunk_graph,
+              runtime_chunk_idx,
+              &runtime_chunk_bits,
+              &consumer_chunks,
+              &every_static_import,
+            )
+          })
+          .filter(|&host| {
+            self.runtime_host_keeps_consumer_order(
+              chunk_graph,
+              host,
+              &consumer_chunks,
+              &runtime_chunk.bits,
+              &mut late_entries,
+            )
+          })
+          .filter(|&host| {
+            self.runtime_merge_preserves_dynamic_entry_namespace(
+              chunk_graph,
+              host,
+              &consumer_chunks,
+            )
+          })
+          .filter(|&host| {
+            self.runtime_host_keeps_evaluation_order(
+              chunk_graph,
+              host,
+              runtime_chunk_idx,
+              used_symbol_refs_builder,
+              &mut import_edges,
+            )
+          })
+          .or_else(|| {
+            self
+              .find_consumer_dominator(
+                &consumer_chunks,
+                chunk_graph,
+                module_table,
+                &kept_static_imports,
+                &every_static_import,
+              )
+              .filter(|&target_chunk_idx| {
+                Self::runtime_merge_target_is_allowed(chunk_graph, target_chunk_idx)
+                  && self.runtime_target_is_tla_safe(
+                    chunk_graph,
+                    target_chunk_idx,
+                    &consumer_chunks,
+                  )
+                  && self.runtime_merge_preserves_target_signature(
+                    chunk_graph,
+                    target_chunk_idx,
+                    &consumer_chunks,
+                  )
+                  && self.runtime_merge_preserves_dynamic_entry_namespace(
+                    chunk_graph,
+                    target_chunk_idx,
+                    &consumer_chunks,
+                  )
+                  && !Self::runtime_target_would_create_static_cycle(
+                    target_chunk_idx,
+                    &consumer_chunks,
+                    &every_static_import,
+                  )
+                  && self.runtime_host_keeps_evaluation_order(
+                    chunk_graph,
+                    target_chunk_idx,
+                    runtime_chunk_idx,
+                    used_symbol_refs_builder,
+                    &mut import_edges,
+                  )
+              })
+          });
+        (target_chunk_idx, Some(runtime_chunk_bits))
+      }
     };
     let Some(target_chunk_idx) = target_chunk_idx else {
       return;
     };
     if target_chunk_idx == runtime_chunk_idx {
+      return;
+    }
+    if self.options.experimental.is_import_defer_enabled()
+      && chunk_graph.chunk_table[target_chunk_idx]
+        .modules
+        .iter()
+        .any(|&idx| self.link_output.metas[idx].wrapped_by_import_defer)
+      && Self::runtime_host_is_cyclic(
+        target_chunk_idx,
+        import_edges.get_or_insert_with(|| {
+          self.predicted_static_import_edges(chunk_graph, used_symbol_refs_builder)
+        }),
+      )
+    {
+      return;
+    }
+    // Declaration plugins discard generated runtime statements in `renderChunk`, so these
+    // chunks cannot host executable helpers. Check every merge path, including a sole consumer.
+    // See internal-docs/code-splitting/implementation.md
+    if chunk_graph.chunk_table[target_chunk_idx].modules.iter().any(|&module_idx| {
+      module_table[module_idx].as_normal().is_some_and(|module| {
+        [".d.ts", ".d.mts", ".d.cts"].iter().any(|suffix| module.id.as_str().ends_with(suffix))
+      })
+    }) {
       return;
     }
     let runtime_chunk_helpers =
@@ -1220,16 +1827,32 @@ impl GenerateStage<'_> {
     );
     let target_chunk = &mut chunk_graph.chunk_table[target_chunk_idx];
     target_chunk.depended_runtime_helper.insert(runtime_chunk_helpers);
-    // A sole-consumer host already has exact bits: the runtime becomes internal to it, so nobody
-    // else loads it through this chunk. The post-order-lowering standalone runtime chunk carries
-    // synthetic all-live-union bits (minted as a universal source), and folding those in would
-    // widen the host's bits — visible through bits-derived chunk names.
-    if matches!(cascade, RuntimeMergeCascade::Full) {
-      target_chunk.bits.union(&runtime_chunk_bits);
+    if let Some(host_bits) = host_bits {
+      target_chunk.bits.union(&host_bits);
     }
     chunk_graph
       .post_chunk_optimization_operations
       .insert(runtime_chunk_idx, PostChunkOptimizationOperation::Removed);
+  }
+
+  /// A cyclic importer can call a hoisted deferred initializer before its host evaluates.
+  /// Keep its helpers in a separate dependency that evaluates before the cycle.
+  /// See internal-docs/code-splitting/implementation.md ("Runtime module placement").
+  fn runtime_host_is_cyclic(
+    host: ChunkIdx,
+    edges: &IndexVec<ChunkIdx, FxHashSet<ChunkIdx>>,
+  ) -> bool {
+    let mut pending: Vec<_> = edges[host].iter().copied().collect();
+    let mut seen = FxHashSet::default();
+    while let Some(chunk) = pending.pop() {
+      if chunk == host {
+        return true;
+      }
+      if seen.insert(chunk) {
+        pending.extend(&edges[chunk]);
+      }
+    }
+    false
   }
 
   fn find_single_runtime_consumer(
@@ -1251,7 +1874,7 @@ impl GenerateStage<'_> {
     runtime_chunk_idx: ChunkIdx,
     runtime_chunk_bits: &BitSet,
     consumer_chunks: &FxHashSet<ChunkIdx>,
-    module_table: &ModuleTable,
+    every_static_import: &StaticChunkReachability,
   ) -> Option<ChunkIdx> {
     let mut hosts = chunk_graph.chunk_table.iter_enumerated().filter_map(|(chunk_idx, chunk)| {
       (chunk_idx != runtime_chunk_idx
@@ -1268,8 +1891,7 @@ impl GenerateStage<'_> {
       && !Self::runtime_target_would_create_static_cycle(
         host,
         consumer_chunks,
-        chunk_graph,
-        module_table,
+        every_static_import,
       ))
     .then_some(host)
   }
@@ -1337,6 +1959,221 @@ impl GenerateStage<'_> {
     consumers
   }
 
+  /// Returns whether a bitset host keeps the evaluation order of each runtime consumer. A consumer
+  /// that does not import the host yet must import it for the helpers. Then the host runs before
+  /// that consumer, also when the source runs the consumer first. The new import is safe in these
+  /// conditions:
+  ///
+  /// - The consumer already imports a module of the host, with an import that tree shaking keeps.
+  ///   The helpers then join that import.
+  /// - Only dynamic entries that start after the runtime entries load the consumer. The host is
+  ///   then evaluated before the consumer starts.
+  ///
+  /// The strict path does not need this check, because the order plan wraps the modules whose
+  /// order matters. See internal-docs/code-splitting/implementation.md#runtime-module-placement.
+  fn runtime_host_keeps_consumer_order(
+    &self,
+    chunk_graph: &ChunkGraph,
+    host: ChunkIdx,
+    consumer_chunks: &FxHashSet<ChunkIdx>,
+    runtime_bits: &BitSet,
+    late_entries: &mut Option<BitSet>,
+  ) -> bool {
+    if self.options.is_strict_execution_order_enabled() {
+      return true;
+    }
+    consumer_chunks.iter().all(|&consumer| {
+      consumer == host
+        || self.chunk_imports_chunk(chunk_graph, consumer, host)
+        || chunk_graph.chunk_table[consumer].bits.is_subset(
+          late_entries.get_or_insert_with(|| self.late_runtime_entries(chunk_graph, runtime_bits)),
+        )
+    })
+  }
+
+  /// Whether the runtime can move into `host` and every chunk that imports `host` still evaluates
+  /// the chunks in the same order. A chunk that hosts the runtime module gets chunk `exec_order` 0,
+  /// because `assign_chunk_exec_orders` keys a common chunk on its first module, and the runtime
+  /// module has `exec_order` 0. `sort_chunk_importees` then puts the host first in every import
+  /// list, and the source order walk moves back only the importees that it ranks. An importee that
+  /// the walk does not reach, for example a chunk that the importer reads through a namespace import
+  /// of a re-export module without side effects, keeps its position and runs after the host. In
+  /// `code_splitting/runtime_host_import_order_namespace_import`, `c` would import the chunk of
+  /// `common.js` before the chunk of `init.js`, and `common.js` would read a global before
+  /// `init.js` sets it.
+  ///
+  /// The check sorts the imports of each importer of the host twice, with the `exec_order` of the
+  /// standalone layout and with the host first. When the two sorts differ, the check walks the
+  /// imports from the importer depth first with each sort (`chunk_evaluation_order`), and accepts
+  /// the host only when both walks give the same order. For example, a host that moves before a
+  /// chunk that it imports itself still evaluates after that chunk. The importers come from the
+  /// predicted static import edges, which also have the imports that the walk does not reach.
+  ///
+  /// An entry chunk skips the runtime module in its key, so it does not move while it stays an
+  /// entry chunk. But `preserve_strict_entry_signatures` can later turn an entry chunk host into a
+  /// common chunk behind an entry facade, and nothing checks that host again. The debug assertion
+  /// in `compute_cross_chunk_links` checks the final layout in the test suite. The strict path
+  /// models the chunk `exec_order` in its order analysis, so it needs no check.
+  /// See internal-docs/code-splitting/implementation.md#runtime-module-placement.
+  fn runtime_host_keeps_evaluation_order(
+    &self,
+    chunk_graph: &ChunkGraph,
+    host: ChunkIdx,
+    runtime_chunk_idx: ChunkIdx,
+    used_symbol_refs_builder: &UsedSymbolRefsBuilder,
+    import_edges: &mut Option<IndexVec<ChunkIdx, FxHashSet<ChunkIdx>>>,
+  ) -> bool {
+    if self.options.is_strict_execution_order_enabled()
+      || !matches!(chunk_graph.chunk_table[host].kind, ChunkKind::Common)
+    {
+      return true;
+    }
+    let import_edges = &*import_edges.get_or_insert_with(|| {
+      self.predicted_static_import_edges(chunk_graph, used_symbol_refs_builder)
+    });
+    let exec_order = |chunk_idx: ChunkIdx| chunk_graph.chunk_table[chunk_idx].exec_order;
+    // `chunk_importee_ranks` walks the modules of a chunk, so each chunk gets its ranks only once.
+    let mut ranks = FxHashMap::default();
+    // The imports of a chunk in the order that `sort_chunk_importees` gives, with the runtime in its
+    // own chunk or in the host. The runtime chunk is not in the output when the runtime moves into
+    // the host, so neither order has it.
+    let mut sorted_importees = |chunk_idx: ChunkIdx, hosted: bool| {
+      let mut importees = import_edges[chunk_idx]
+        .iter()
+        .copied()
+        .filter(|&importee| importee != runtime_chunk_idx)
+        .collect::<Vec<_>>();
+      if importees.len() > 1 {
+        let ranks = ranks
+          .entry(chunk_idx)
+          .or_insert_with(|| self.chunk_importee_ranks(chunk_graph, chunk_idx));
+        if hosted {
+          sort_chunk_importees_by(
+            &mut importees,
+            |chunk_idx| (chunk_idx != host, exec_order(chunk_idx)),
+            Some(ranks),
+          );
+        } else {
+          sort_chunk_importees_by(&mut importees, exec_order, Some(ranks));
+        }
+      }
+      importees
+    };
+    import_edges.iter_enumerated().all(|(importer, importees)| {
+      if importer == host || !importees.contains(&host) || !chunk_graph.chunk_is_live(importer) {
+        return true;
+      }
+      let standalone = sorted_importees(importer, false);
+      if standalone.len() < 2 || standalone == sorted_importees(importer, true) {
+        return true;
+      }
+      let standalone =
+        chunk_evaluation_order(importer, |chunk_idx| sorted_importees(chunk_idx, false));
+      let hosted = chunk_evaluation_order(importer, |chunk_idx| sorted_importees(chunk_idx, true));
+      standalone == hosted
+    })
+  }
+
+  /// Returns the entry bits that a bitset host must have, so that the host is always loaded when a
+  /// runtime consumer runs. The bits of the runtime module cover only the consumers that exist at
+  /// link time. Facade elimination can later make a chunk outside these bits a runtime consumer. If
+  /// the host has only the link-time bits, the entries of that chunk then load the host only to get
+  /// helpers. So this function adds each consumer entry that can start while the host is not
+  /// loaded.
+  /// See internal-docs/code-splitting/implementation.md#runtime-module-placement.
+  fn runtime_bits_covering_consumers(
+    &self,
+    chunk_graph: &ChunkGraph,
+    runtime_bits: &BitSet,
+    consumer_chunks: &FxHashSet<ChunkIdx>,
+    late_entries: &mut Option<BitSet>,
+  ) -> BitSet {
+    // Calculate with byte-wise set operations. The result is the runtime bits, plus each consumer
+    // entry that is not a late entry. No late entry is in the runtime bits, so the subtraction
+    // keeps all of the runtime bits.
+    let mut bits = runtime_bits.clone();
+    for &chunk_idx in consumer_chunks {
+      bits.union(&chunk_graph.chunk_table[chunk_idx].bits);
+    }
+    if bits != *runtime_bits {
+      bits.subtract(
+        late_entries.get_or_insert_with(|| self.late_runtime_entries(chunk_graph, runtime_bits)),
+      );
+    }
+    bits
+  }
+
+  /// Returns the late entries: the entries in `entries_loaded_after(runtime_bits)` that are not in
+  /// `runtime_bits`. A late entry starts only after an entry in `runtime_bits` loads the host.
+  fn late_runtime_entries(&self, chunk_graph: &ChunkGraph, runtime_bits: &BitSet) -> BitSet {
+    let mut entries = self.entries_loaded_after(chunk_graph, runtime_bits);
+    entries.subtract(runtime_bits);
+    entries
+  }
+
+  /// Returns `entries`, plus each dynamic entry that can start only after one of the result entries
+  /// starts. A dynamic entry is in the result when these conditions are true:
+  ///
+  /// - It has at least one included `import()` site.
+  /// - Each of its included `import()` sites is in a chunk that only result entries load.
+  ///
+  /// Tree shaking sorts the dynamic entries in topological order of the `import()` graph
+  /// (`sort_dynamic_entries_by_topological_order`). Thus, when the `import()` graph has no cycle,
+  /// the first pass finds the full result, and the second pass finds no change. A worklist with a
+  /// counter for each chunk does not need the second pass. But its setup cost made it slower than
+  /// this loop on synthetic graphs of up to 4,000 entries.
+  fn entries_loaded_after(&self, chunk_graph: &ChunkGraph, entries: &BitSet) -> BitSet {
+    // The value is `None` when an importer has no chunk. Such a dynamic entry is never in the
+    // result.
+    let importer_chunks_by_dynamic_entry = self
+      .link_output
+      .entries
+      .iter()
+      .flat_map(|(&idx, entry_points)| entry_points.iter().map(move |entry| (idx, entry)))
+      .enumerate()
+      .filter(|(_, (_, entry_point))| entry_point.kind.is_dynamic_import())
+      .map(|(entry_bit, (entry_module_idx, entry_point))| {
+        let importer_chunks = entry_point
+          .related_stmt_infos
+          .iter()
+          .filter(|(importer_idx, stmt_info_idx, _, import_record_idx)| {
+            self.is_included_dynamic_import_record(
+              *importer_idx,
+              *stmt_info_idx,
+              *import_record_idx,
+              entry_module_idx,
+            )
+          })
+          .map(|(importer_idx, ..)| chunk_graph.module_to_chunk[*importer_idx])
+          .collect::<Option<Vec<_>>>();
+        let entry_bit = u32::try_from(entry_bit).expect("Too many entries, u32 overflowed.");
+        (entry_bit, importer_chunks)
+      })
+      .collect::<Vec<_>>();
+
+    let mut loaded = entries.clone();
+    loop {
+      let mut changed = false;
+      for (entry_bit, importer_chunks) in &importer_chunks_by_dynamic_entry {
+        let Some(importer_chunks) = importer_chunks else {
+          continue;
+        };
+        if !loaded.has_bit(*entry_bit)
+          && !importer_chunks.is_empty()
+          && importer_chunks
+            .iter()
+            .all(|&chunk_idx| chunk_graph.chunk_table[chunk_idx].bits.is_subset(&loaded))
+        {
+          loaded.set_bit(*entry_bit);
+          changed = true;
+        }
+      }
+      if !changed {
+        return loaded;
+      }
+    }
+  }
+
   fn chunk_references_runtime_symbol(&self, chunk: &Chunk, runtime_module_idx: ModuleIdx) -> bool {
     chunk.modules.iter().copied().any(|module_idx| {
       if module_idx == runtime_module_idx {
@@ -1375,7 +2212,7 @@ impl GenerateStage<'_> {
     runtime_chunk_idx: ChunkIdx,
     runtime_chunk_bits: &BitSet,
     consumer_chunks: &FxHashSet<ChunkIdx>,
-    module_table: &ModuleTable,
+    every_static_import: &StaticChunkReachability,
   ) -> Option<ChunkIdx> {
     chunk_graph.chunk_table.iter_enumerated().find_map(|(chunk_idx, chunk)| {
       if chunk_idx == runtime_chunk_idx
@@ -1391,8 +2228,7 @@ impl GenerateStage<'_> {
       (!Self::runtime_target_would_create_static_cycle(
         chunk_idx,
         consumer_chunks,
-        chunk_graph,
-        module_table,
+        every_static_import,
       ) && self.runtime_target_is_tla_safe(chunk_graph, chunk_idx, consumer_chunks))
       .then_some(chunk_idx)
     })
@@ -1415,19 +2251,28 @@ impl GenerateStage<'_> {
       || (consumer_chunks.len() == 1 && consumer_chunks.contains(&target_chunk_idx))
   }
 
-  /// Whether folding the runtime module into `target_chunk_idx` keeps the
-  /// target's public export signature intact.
+  /// Returns `false` when a merge of the runtime module into `target_chunk_idx` adds helper exports
+  /// to a fixed entry signature.
   ///
-  /// When another consumer reads helpers from the host cross-chunk, the host has
-  /// to *export* those helper symbols. On a user-defined entry whose
-  /// `preserveEntrySignatures` fixes its surface, that leaks internal helper
-  /// names onto the declared signature, so the runtime must not merge there.
+  /// After the merge, the target chunk is the host of the runtime. When a consumer other than the
+  /// host uses helpers, the host must export these helpers. These exports add internal helper names
+  /// to the signature of the host. So the runtime must not go into a user-defined entry with a
+  /// fixed signature.
   ///
-  /// Safe when any of:
-  /// - the target is the only consumer (helpers stay internal — no re-export),
-  /// - the target is not a user-defined entry (a common chunk has no signature),
-  /// - `preserveEntrySignatures` allows extra exports: `allow-extension`/`false`,
-  ///   or `exports-only` for an entry that declares no exports.
+  /// An entry from `this.emitFile({ type: 'chunk' })` is a user-defined entry too. Its signature
+  /// comes from its `preserveSignature` option, or from `preserveEntrySignatures` when the plugin
+  /// does not set that option. When the helpers change the signature of this entry,
+  /// `preserve_strict_entry_signatures` gives it a facade (`issues/11351_dynamic_import`).
+  ///
+  /// The function returns `true` in each of these conditions:
+  /// - The target is the only consumer. Then the helpers stay internal, and the host does not
+  ///   export them.
+  /// - The target is not a user-defined or emitted entry. Only these entries can have a fixed
+  ///   signature.
+  /// - The signature is not fixed. Its setting (`preserveEntrySignatures` or `preserveSignature`)
+  ///   is `allow-extension` or `false`, or it is `exports-only` and the entry has no exports.
+  ///
+  /// See internal-docs/code-splitting/implementation.md#runtime-module-placement.
   fn runtime_merge_preserves_target_signature(
     &self,
     chunk_graph: &ChunkGraph,
@@ -1443,7 +2288,7 @@ impl GenerateStage<'_> {
     let ChunkKind::EntryPoint { meta, module: entry_module_idx, .. } = target_chunk.kind else {
       return true;
     };
-    if !meta.contains(ChunkMeta::UserDefinedEntry) {
+    if !meta.intersects(ChunkMeta::UserDefinedEntry | ChunkMeta::EmittedChunk) {
       return true;
     }
     match target_chunk.preserve_entry_signature {
@@ -1457,21 +2302,36 @@ impl GenerateStage<'_> {
     }
   }
 
+  /// The cycle check follows every static import record, also a record that tree shaking drops. A
+  /// cycle check must not miss an edge that the output has. An extra edge only rejects a target,
+  /// and the runtime then stays standalone.
   fn runtime_target_would_create_static_cycle(
     target_chunk_idx: ChunkIdx,
     consumer_chunks: &FxHashSet<ChunkIdx>,
-    chunk_graph: &ChunkGraph,
-    module_table: &ModuleTable,
+    every_static_import: &StaticChunkReachability,
   ) -> bool {
     consumer_chunks.iter().any(|&consumer_chunk_idx| {
       consumer_chunk_idx != target_chunk_idx
-        && Self::chunk_reaches_via_static_import(
-          target_chunk_idx,
-          consumer_chunk_idx,
-          chunk_graph,
-          module_table,
-        )
+        && every_static_import.reaches(target_chunk_idx, consumer_chunk_idx)
     })
+  }
+
+  /// Pushes the target of every static import record of a module, also a record that tree shaking
+  /// drops.
+  fn push_static_import_targets(
+    module_table: &ModuleTable,
+    module_idx: ModuleIdx,
+    targets: &mut Vec<ModuleIdx>,
+  ) {
+    if let Some(module) = module_table[module_idx].as_normal() {
+      targets.extend(
+        module
+          .import_records
+          .iter()
+          .filter(|rec| rec.kind.is_static())
+          .filter_map(|rec| rec.resolved_module),
+      );
+    }
   }
 
   /// Return the unique `consumers` member that every other member reaches
@@ -1479,80 +2339,118 @@ impl GenerateStage<'_> {
   /// chunk is a "downstream sink" of the consumer set — placing the runtime
   /// there adds no new back-edges, so no cycle can form. Returns `None` when
   /// the set has no dominator (e.g. consumers sit in parallel sub-graphs).
+  ///
+  /// Every consumer imports the dominator for helpers. The search has two steps:
+  /// 1. Follow only the imports that the output keeps (`push_kept_static_importees`, the rule of
+  ///    `chunk_importee_ranks`). Every consumer already loads such a dominator, so the helper
+  ///    import adds no chunk load.
+  /// 2. Follow every static import record, also a record that tree shaking drops, and accept the
+  ///    dominator only when its load is harmless (`runtime_host_load_is_harmless`). A consumer that
+  ///    reaches the dominator only through a dropped import does not load it yet, and the helper
+  ///    import then loads it for real. In `issues/10543`, `lab` reaches `w.js` only through a
+  ///    dropped import, but the `w.js` chunk runs nothing at load time, so the runtime stays there.
+  ///    In `code_splitting/runtime_host_dominator_tree_shaken_entry_import`, the dominator
+  ///    imports the external `server-only`, so the runtime stays standalone.
+  ///
+  /// See internal-docs/code-splitting/implementation.md.
   fn find_consumer_dominator(
+    &self,
     consumers: &FxHashSet<ChunkIdx>,
     chunk_graph: &ChunkGraph,
     module_table: &ModuleTable,
+    kept_static_imports: &StaticChunkReachability,
+    every_static_import: &StaticChunkReachability,
   ) -> Option<ChunkIdx> {
     if consumers.len() <= 1 {
       return consumers.iter().copied().next();
     }
-    consumers.iter().copied().find(|&candidate| {
-      consumers.iter().all(|&other| {
-        other == candidate
-          || Self::chunk_reaches_via_static_import(other, candidate, chunk_graph, module_table)
-      })
-    })
+    let dominates = |candidate: ChunkIdx, reachability: &StaticChunkReachability| {
+      consumers.iter().all(|&other| other == candidate || reachability.reaches(other, candidate))
+    };
+    consumers.iter().copied().find(|&candidate| dominates(candidate, kept_static_imports)).or_else(
+      || {
+        consumers
+          .iter()
+          .copied()
+          .filter(|&candidate| {
+            self.runtime_host_load_is_harmless(candidate, chunk_graph, module_table)
+          })
+          .find(|&candidate| dominates(candidate, every_static_import))
+      },
+    )
   }
 
-  /// BFS from `from` across chunks, following only import records that become
-  /// static chunk-loading edges through still-live target chunks.
-  ///
-  /// Edge filtering rationale:
-  /// - Dynamic imports are not followed. Static imports and `require()` can
-  ///   both become static chunk imports in the generated output, so both can
-  ///   close the helper-import cycle this check is guarding against.
-  /// - Targets present in `post_chunk_optimization_operations` are skipped.
-  ///   Those chunks are already slated for removal/redirection by the
-  ///   surrounding facade-elimination pass, so their edges aren't part of the
-  ///   post-optimization graph.
-  /// - Self-edges (`target_chunk == current`) are skipped — an intra-chunk
-  ///   import can't form an inter-chunk cycle.
-  /// - Besides module import records, an entry-point chunk whose entry module
-  ///   was captured into another chunk (e.g. by a `codeSplitting` group) gets a
-  ///   render-time static import of that module's wrapper/namespace from the
-  ///   capturing chunk, so that facade edge is followed too (#9993).
-  fn chunk_reaches_via_static_import(
-    from: ChunkIdx,
-    to: ChunkIdx,
+  /// Whether a consumer may import `target_chunk_idx` for helpers although it does not load the
+  /// chunk yet. The load is harmless when it runs nothing observable. In the chunk, and in every
+  /// chunk that it imports through kept edges, each module must be the runtime, be wrapped (its
+  /// body runs only in `init_*()`), or have no side effects. No module there may keep an import of
+  /// an external module: external imports run at load time also for wrapped modules. In an entry
+  /// chunk the entry module runs at load time and can call the wrappers, so wrapping does not count
+  /// there. A module without side effects by the `moduleSideEffects` option counts as harmless:
+  /// that is the contract of the option.
+  fn runtime_host_load_is_harmless(
+    &self,
+    target_chunk_idx: ChunkIdx,
     chunk_graph: &ChunkGraph,
     module_table: &ModuleTable,
   ) -> bool {
+    let runtime_idx = self.link_output.runtime.id();
     let mut visited = FxHashSet::default();
-    let mut queue = VecDeque::from([from]);
+    let mut queue = VecDeque::from([target_chunk_idx]);
+    let mut targets = vec![];
     while let Some(current) = queue.pop_front() {
       if !visited.insert(current) {
         continue;
       }
-      if current == to {
-        return true;
+      let chunk = &chunk_graph.chunk_table[current];
+      let mut is_entry_chunk = false;
+      if let ChunkKind::EntryPoint { module: entry_module_idx, .. } = chunk.kind {
+        is_entry_chunk = true;
+        if module_table[entry_module_idx].side_effects().has_side_effects() {
+          return false;
+        }
+        if let Some(entry_module_chunk) = chunk_graph.module_to_chunk[entry_module_idx]
+          && entry_module_chunk != current
+          && !chunk_graph.post_chunk_optimization_operations.contains_key(&entry_module_chunk)
+        {
+          queue.push_back(entry_module_chunk);
+        }
       }
-      if let ChunkKind::EntryPoint { module: entry_module_idx, .. } =
-        chunk_graph.chunk_table[current].kind
-        && let Some(entry_module_chunk) = chunk_graph.module_to_chunk[entry_module_idx]
-        && entry_module_chunk != current
-        && !chunk_graph.post_chunk_optimization_operations.contains_key(&entry_module_chunk)
-      {
-        queue.push_back(entry_module_chunk);
-      }
-      for &module_idx in &chunk_graph.chunk_table[current].modules {
+      for &module_idx in &chunk.modules {
+        if module_idx == runtime_idx {
+          continue;
+        }
+        let meta = &self.link_output.metas[module_idx];
+        let wrapped = !is_entry_chunk && !matches!(meta.wrap_kind(), WrapKind::None);
+        if !wrapped && module_table[module_idx].side_effects().has_side_effects() {
+          return false;
+        }
         let Some(module) = module_table[module_idx].as_normal() else {
           continue;
         };
+        let keeps_external_import = module
+          .import_records
+          .iter()
+          .filter(|rec| rec.kind.is_static())
+          .filter_map(|rec| rec.resolved_module)
+          .any(|dep_idx| {
+            module_table[dep_idx].is_external() && meta.load_dependencies.contains(&dep_idx)
+          });
+        if keeps_external_import {
+          return false;
+        }
+        self.push_kept_static_importees(module_idx, &mut targets);
         queue.extend(
-          module
-            .import_records
-            .iter()
-            .filter(|rec| rec.kind.is_static())
-            .filter_map(|rec| chunk_graph.module_to_chunk[rec.resolved_module?])
-            .filter(|&target_chunk| {
+          targets.drain(..).filter_map(|target| chunk_graph.module_to_chunk[target]).filter(
+            |&target_chunk| {
               target_chunk != current
                 && !chunk_graph.post_chunk_optimization_operations.contains_key(&target_chunk)
-            }),
+            },
+          ),
         );
       }
     }
-    false
+    true
   }
 
   /// Move modules from common chunks into facade entry chunks, then retarget
@@ -1567,6 +2465,9 @@ impl GenerateStage<'_> {
       let from_chunk_modules = std::mem::take(&mut from_chunk.modules);
       let from_chunk_debug_info = std::mem::take(&mut from_chunk.debug_info);
       let from_chunk_runtime_helper = std::mem::take(&mut from_chunk.depended_runtime_helper);
+      let from_chunk_name = if merge.inherit_group { from_chunk.name.take() } else { None };
+      let from_chunk_reason =
+        merge.inherit_group.then(|| std::mem::take(&mut from_chunk.chunk_reason_type));
       for module_idx in &from_chunk_modules {
         chunk_graph.module_to_chunk[*module_idx] = Some(merge.to_chunk_idx);
       }
@@ -1574,6 +2475,12 @@ impl GenerateStage<'_> {
       to_chunk.modules.extend(from_chunk_modules);
       to_chunk.debug_info.extend(from_chunk_debug_info);
       to_chunk.depended_runtime_helper.insert(from_chunk_runtime_helper);
+      if from_chunk_name.is_some() {
+        to_chunk.name = from_chunk_name;
+      }
+      if let Some(reason) = from_chunk_reason {
+        to_chunk.chunk_reason_type = reason;
+      }
       chunk_graph
         .post_chunk_optimization_operations
         .insert(merge.from_chunk_idx, PostChunkOptimizationOperation::Removed);
@@ -1613,4 +2520,91 @@ impl GenerateStage<'_> {
       }
     }
   }
+}
+
+/// Reachability over the static chunk-loading edges of the chunk graph, for the runtime-merge
+/// cycle and dominator checks. `module_targets` pushes the modules that a module imports
+/// statically: the dominator search's first step follows only the imports that the output keeps,
+/// the cycle check and its second step every static import record.
+///
+/// Edge filtering rationale:
+/// - Dynamic imports are not followed. Static imports and `require()` can
+///   both become static chunk imports in the generated output, so both can
+///   close the helper-import cycle this check is guarding against.
+/// - Targets present in `post_chunk_optimization_operations` are skipped.
+///   Those chunks are already slated for removal/redirection by the
+///   surrounding facade-elimination pass, so their edges aren't part of the
+///   post-optimization graph.
+/// - Self-edges (`target_chunk == current`) are skipped — an intra-chunk
+///   import can't form an inter-chunk cycle.
+/// - Besides module import records, an entry-point chunk whose entry module
+///   was captured into another chunk (e.g. by a `codeSplitting` group) gets a
+///   render-time static import of that module's wrapper/namespace from the
+///   capturing chunk, so that facade edge is followed too (#9993).
+///
+/// The edges are collected once and each source's reachable set is computed once, because the
+/// dominator search can ask about every pair of runtime consumers.
+struct StaticChunkReachability {
+  edges: IndexVec<ChunkIdx, Vec<ChunkIdx>>,
+  reachable_from: IndexVec<ChunkIdx, OnceCell<IndexBitSet<ChunkIdx>>>,
+}
+
+impl StaticChunkReachability {
+  fn new(
+    chunk_graph: &ChunkGraph,
+    mut module_targets: impl FnMut(ModuleIdx, &mut Vec<ModuleIdx>),
+  ) -> Self {
+    let is_live_target = |current: ChunkIdx, target: ChunkIdx| {
+      target != current && !chunk_graph.post_chunk_optimization_operations.contains_key(&target)
+    };
+    let mut module_imports = vec![];
+    let edges = chunk_graph
+      .chunk_table
+      .iter_enumerated()
+      .map(|(current, chunk)| {
+        let mut targets = FxHashSet::default();
+        if let ChunkKind::EntryPoint { module: entry_module_idx, .. } = chunk.kind
+          && let Some(entry_module_chunk) = chunk_graph.module_to_chunk[entry_module_idx]
+          && is_live_target(current, entry_module_chunk)
+        {
+          targets.insert(entry_module_chunk);
+        }
+        for &module_idx in &chunk.modules {
+          module_targets(module_idx, &mut module_imports);
+          targets.extend(
+            module_imports
+              .drain(..)
+              .filter_map(|target| chunk_graph.module_to_chunk[target])
+              .filter(|&target_chunk| is_live_target(current, target_chunk)),
+          );
+        }
+        targets.into_iter().collect()
+      })
+      .collect::<IndexVec<ChunkIdx, Vec<ChunkIdx>>>();
+    let reachable_from = edges.iter().map(|_| OnceCell::new()).collect();
+    Self { edges, reachable_from }
+  }
+
+  /// Whether `to` is `from` or loaded, transitively, by static imports from `from`.
+  fn reaches(&self, from: ChunkIdx, to: ChunkIdx) -> bool {
+    self.reachable_from[from]
+      .get_or_init(|| {
+        let mut reachable = IndexBitSet::new(self.edges.len());
+        let mut queue = VecDeque::from([from]);
+        while let Some(current) = queue.pop_front() {
+          if reachable.set_bit(current) {
+            queue.extend(self.edges[current].iter().copied());
+          }
+        }
+        reachable
+      })
+      .has_bit(to)
+  }
+}
+
+fn is_reexport_body(body: &[Statement<'_>]) -> bool {
+  !body.is_empty()
+    && body.iter().all(|stmt| {
+      matches!(stmt, Statement::ExportAllDeclaration(_) | Statement::ExportFromDeclaration(_))
+    })
 }

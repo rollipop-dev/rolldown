@@ -9,7 +9,7 @@ use rolldown_common::{BundleMode, ScanMode};
 #[cfg(feature = "experimental")]
 use rolldown_error::BuildResult;
 #[cfg(feature = "experimental")]
-use std::mem;
+use std::{mem, sync::atomic::Ordering};
 
 #[cfg(feature = "experimental")]
 impl Bundler {
@@ -18,6 +18,11 @@ impl Bundler {
     bundle_mode: BundleMode,
     with_fn: impl AsyncFnOnce(&mut Bundle) -> BuildResult<T>,
   ) -> BuildResult<T> {
+    // A failed scan never reaches `bundle_write`/`bundle_generate`, which otherwise clear this
+    // cache. Load promises must not outlive the build whose native module infos they refer to.
+    if let Some(invalidate_js_side_cache) = &self.options().invalidate_js_side_cache {
+      invalidate_js_side_cache.call().await?;
+    }
     let cache = mem::take(&mut self.cache);
     let mut bundle = self.bundle_factory.create_bundle(bundle_mode, Some(cache))?;
     // Do NOT `?` the build result here. The cache must be moved back into the
@@ -35,27 +40,44 @@ impl Bundler {
     bundle_mode: BundleMode,
     with_fn: impl AsyncFnOnce(&mut Bundle) -> BuildResult<T>,
   ) -> BuildResult<T> {
-    self.with_cached_bundle(bundle_mode, with_fn).await
+    let result = self.with_cached_bundle(bundle_mode, with_fn).await;
+    // Closing the result of a failed watch build keeps its driver.
+    if let Some(handle) = &self.last_bundle_handle
+      && handle.close_hooks_completed()
+    {
+      handle.closed.store(true, Ordering::SeqCst);
+    }
+    result
   }
 
   pub async fn incremental_write(
     &mut self,
     scan_mode: ScanMode<ArcStr>,
   ) -> BuildResult<BundleOutput> {
-    self.incremental_bundle(true, scan_mode).await
+    self.incremental_bundle(true, scan_mode, crate::ScanWarningsMode::Keep).await
   }
 
   pub async fn incremental_generate(
     &mut self,
     scan_mode: ScanMode<ArcStr>,
   ) -> BuildResult<BundleOutput> {
-    self.incremental_bundle(false, scan_mode).await
+    self.incremental_bundle(false, scan_mode, crate::ScanWarningsMode::Keep).await
+  }
+
+  pub async fn incremental_bundle_with_scan_warnings_mode(
+    &mut self,
+    is_write: bool,
+    scan_mode: ScanMode<ArcStr>,
+    scan_warnings_mode: crate::ScanWarningsMode,
+  ) -> BuildResult<BundleOutput> {
+    self.incremental_bundle(is_write, scan_mode, scan_warnings_mode).await
   }
 
   async fn incremental_bundle(
     &mut self,
     is_write: bool,
     scan_mode: ScanMode<ArcStr>,
+    scan_warnings_mode: crate::ScanWarningsMode,
   ) -> BuildResult<BundleOutput> {
     // No snapshot, no graph to build on: scan fully. Deciding before the
     // `BundleMode` choice applies the `IncrementalFullBuild` reset rules to
@@ -68,7 +90,8 @@ impl Bundler {
     };
     let output = self
       .with_cached_bundle(bundle_mode, async |bundle| {
-        let middle_output = bundle.scan_modules(scan_mode).await?;
+        let middle_output =
+          bundle.scan_modules_with_warnings_mode(scan_mode, scan_warnings_mode).await?;
         if is_write {
           bundle.bundle_write(middle_output).await
         } else {

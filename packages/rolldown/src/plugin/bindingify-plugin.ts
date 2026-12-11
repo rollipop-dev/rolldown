@@ -41,6 +41,10 @@ import {
 import type { Plugin, RolldownPlugin } from './index';
 import type { PluginWithInternalHooks } from './internal-hooks';
 import type { PluginContextData } from './plugin-context-data';
+import {
+  createPluginContextSharedParts,
+  type PluginContextSharedParts,
+} from './minimal-plugin-context';
 
 export interface BindingifyPluginArgs {
   // `PluginWithInternalHooks` rather than `Plugin` so the bindingify functions
@@ -53,6 +57,8 @@ export interface BindingifyPluginArgs {
   logLevel: LogLevelOption;
   watchMode: boolean;
   normalizedOutputPlugins: RolldownPlugin[];
+  /** Built once per plugin and given to the plugin context of every hook call. */
+  contextSharedParts: PluginContextSharedParts;
 }
 
 // Note: because napi not catch error, so we need to catch error and print error to debugger in adapter.
@@ -76,6 +82,7 @@ export function bindingifyPlugin(
     logLevel,
     watchMode,
     normalizedOutputPlugins,
+    contextSharedParts: createPluginContextSharedParts(onLog, logLevel, plugin.name!, watchMode),
   };
 
   const { plugin: buildStart, meta: buildStartMeta } = bindingifyBuildStart(args);
@@ -234,27 +241,24 @@ function wrapHandlers(
     'transformCacheHit',
   ] as const) {
     const raw = plugin[hookName] as any;
-    // Measure the handler itself, inside the error wrapper, so the span covers the
-    // plugin's own work rather than the wrapper's promise machinery.
-    const handler = raw && measureHookCost(timings, owner, hookName, raw);
-    if (handler) {
-      plugin[hookName] = async (...args: any[]) => {
-        try {
-          return await handler(...args);
-        } catch (e: any) {
-          return error(
-            logPluginError(e, plugin.name, {
-              hook: hookName,
-              id:
-                hookName === 'transform'
-                  ? args[2]
-                  : hookName === 'transformCacheHit'
-                    ? args[1]
-                    : undefined,
-            }),
-          );
-        }
-      };
+    if (raw) {
+      const onError = (e: any, args: any[]) =>
+        error(
+          logPluginError(e, plugin.name, {
+            hook: hookName,
+            id:
+              hookName === 'transform'
+                ? args[2]
+                : // MARK: - Rollipop
+                  hookName === 'transformCacheHit'
+                  ? args[1]
+                  : undefined,
+          }),
+        );
+      // One wrapper measures the hook and annotates its errors.
+      // Keep synchronous hooks synchronous all the way to the native bridge.
+      // See internal-docs/bundler-data-lifecycle/implementation.md ("Synchronous hook returns").
+      plugin[hookName] = measureHookCost(timings, owner, hookName, raw, onError) as any;
     }
   }
   return plugin;

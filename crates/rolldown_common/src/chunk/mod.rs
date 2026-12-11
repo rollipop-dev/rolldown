@@ -2,6 +2,7 @@ use core::cmp::PartialEq;
 use std::{
   borrow::Cow,
   path::{Path, PathBuf},
+  sync::OnceLock,
 };
 
 use crate::{
@@ -30,6 +31,7 @@ use sugar_path::SugarPath;
 
 use self::types::{
   cross_chunk_import_item::CrossChunkImportItem, preliminary_filename::PreliminaryFilename,
+  static_import::StaticImport,
 };
 
 bitflags::bitflags! {
@@ -82,6 +84,7 @@ pub struct Chunk {
   /// For mixed-mode externals: maps external `namespace_ref` to the node-mode binding name.
   /// Only populated when an external has both ESM and non-ESM importers needing interop.
   pub node_mode_external_ns_names: FxHashMap<SymbolRef, CompactStr>,
+  pub node_require_factory: Option<(CompactStr, OnceLock<Option<ModuleIdx>>)>,
   // Sorted by Chunk#exec_order of the imported chunks
   pub cross_chunk_imports: Vec<ChunkIdx>,
   pub cross_chunk_dynamic_imports: Vec<ChunkIdx>,
@@ -92,8 +95,8 @@ pub struct Chunk {
   pub require_binding_names_for_other_chunks: FxHashMap<ChunkIdx, String>,
   /// The first element of tuple is module idx of external module
   /// the second element is the related named import of external module.
-  /// The second `ModuleIdx` is the importer of the named import which is used to look up related
-  /// import attribute.
+  /// The second `ModuleIdx` is the importer of the named import. Its module format decides the
+  /// interop of the import.
   pub direct_imports_from_external_modules: Vec<(ModuleIdx, Vec<(ModuleIdx, NamedImport)>)>,
   /// Used for cjs, umd, iife
   /// The module directly imported symbol actually came from external modules.
@@ -104,13 +107,18 @@ pub struct Chunk {
   pub chunk_reason_type: Box<ChunkReasonType>,
   pub preserve_entry_signature: Option<PreserveEntrySignatures>,
   pub depended_runtime_helper: RuntimeHelper,
-  /// related to [`crate::types::import_record::ImportRecordMeta::EntryLevelExternal`]
+  /// The externals that this entry chunk re-exports at entry level, sorted by exec order.
+  /// See `internal-docs/external-star-exports/implementation.md`.
   pub entry_level_external_module_idx: Vec<ModuleIdx>,
+  /// Ordered chunk imports and external import candidates for rendering, including direct external
+  /// imports, entry-level external re-exports, and the local require factory.
+  pub static_imports: Vec<StaticImport>,
+  pub body_external_imports: Vec<ModuleIdx>,
   pub insert_map: FxHashMap<ModuleIdx, Vec<(ModuleIdx, ImportRecordIdx)>>,
   pub remove_map: FxHashMap<ModuleIdx, Vec<ImportRecordIdx>>,
-  pub transformed_parts_rendered: FxIndexMap<(ModuleIdx, ImportRecordIdx), String>,
+  /// The deferred groups of the chunk (`GenerateStage::group_deferred_modules`).
   pub module_groups: Vec<ModuleGroup>,
-  pub module_idx_to_group_idx: FxHashMap<ModuleIdx, usize>,
+  /// The parts of each root and member of a deferred group, from its finalizer.
   pub module_idx_to_render_concatenated_module:
     FxHashMap<ModuleIdx, RenderedConcatenatedModuleParts>,
   /// Pre-computed export mode for the chunk
@@ -118,6 +126,15 @@ pub struct Chunk {
 }
 
 impl Chunk {
+  pub fn node_require_import(&self) -> Option<(ModuleIdx, &str)> {
+    let (name, module) = self.node_require_factory.as_ref()?;
+    Some((module.get().copied().flatten()?, name.as_str()))
+  }
+
+  pub fn is_entry_level_external(&self, external_idx: ModuleIdx) -> bool {
+    self.entry_level_external_module_idx.contains(&external_idx)
+  }
+
   pub fn new(
     name: Option<ArcStr>,
     file_name: Option<ArcStr>,
@@ -138,10 +155,6 @@ impl Chunk {
       preserve_entry_signature,
       ..Self::default()
     }
-  }
-
-  pub fn has_side_effect(&self, module_table: &ModuleTable) -> bool {
-    self.modules.iter().any(|&module_id| module_table[module_id].side_effects().has_side_effects())
   }
 
   pub fn import_path_for(&self, importee: &Chunk) -> String {
@@ -241,6 +254,9 @@ impl Chunk {
       return Ok(None);
     };
     let sourcemap_filename = sourcemap_filename.call(rollup_pre_rendered_chunk).await?;
+    if sourcemap_filename.is_empty() {
+      return Ok(None);
+    }
 
     let filename_template = FilenameTemplate::new(sourcemap_filename, "output.sourcemapFileNames");
     let has_hash_pattern = filename_template.has_hash_pattern();
@@ -340,12 +356,5 @@ impl Chunk {
 
   pub fn is_async_entry(&self) -> bool {
     matches!(&self.kind, ChunkKind::EntryPoint { meta, .. } if meta.contains(ChunkMeta::DynamicImported))
-  }
-
-  /// Returns true if this chunk is an entry point.
-  /// Entry points include both user-defined entries and dynamically imported modules.
-  /// When `generatedCode.symbols` is enabled, entry point chunks get `Symbol.toStringTag` defined.
-  pub fn is_entry_point(&self) -> bool {
-    matches!(&self.kind, ChunkKind::EntryPoint { .. })
   }
 }

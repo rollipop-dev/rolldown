@@ -4,7 +4,8 @@ use arcstr::ArcStr;
 use rolldown_common::{ModuleType, ResolvedExternal};
 use rolldown_plugin::{
   HookRenderChunkArgs, HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput,
-  HookResolveIdReturn, HookUsage, Plugin, PluginContext, PluginHookMeta, PluginOrder,
+  HookResolveIdReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
+  PluginHookMeta, PluginOrder,
 };
 use rolldown_plugin_utils::{emit_asset, rewrite_emitted_asset_references};
 use rolldown_utils::url::clean_url;
@@ -36,13 +37,21 @@ impl Plugin for CopyModulePlugin {
   }
 
   fn register_hook_usage(&self) -> HookUsage {
-    HookUsage::ResolveId | HookUsage::RenderChunk
+    // The persistent cache counts every `resolve_id` call, and this hook is not cacheable. So
+    // register it only when there is something to copy.
+    if self.copy_extensions.is_empty() {
+      HookUsage::empty()
+    } else {
+      HookUsage::ResolveId | HookUsage::RenderChunk
+    }
   }
 
   fn resolve_id_meta(&self) -> Option<PluginHookMeta> {
     // Run before users' resolve_id hooks to ensure:
     // - For matched modules, to handle it correctly without users' interference.
-    Some(PluginHookMeta { order: Some(PluginOrder::Pre) })
+    // Not cacheable: it reads and emits the copied file, which is not an input of the importer's
+    // saved result.
+    Some(PluginHookMeta { order: Some(PluginOrder::Pre), cache: Some(false) })
   }
 
   async fn resolve_id(
@@ -60,7 +69,16 @@ impl Plugin for CopyModulePlugin {
     }
 
     // Resolve the specifier to get the absolute path
-    let resolved = ctx.resolve(args.specifier, args.importer, None).await?;
+    let resolved = ctx
+      .resolve(
+        args.specifier,
+        args.importer,
+        Some(PluginContextResolveOptions {
+          attributes: args.attributes.clone(),
+          ..Default::default()
+        }),
+      )
+      .await?;
 
     let resolved_id = match resolved {
       Ok(id) => id,
@@ -74,6 +92,13 @@ impl Plugin for CopyModulePlugin {
     // `external` flag and try to read `*.jpg` from disk, emitting a
     // confusing `Failed to read copy module *.jpg` error.
     if resolved_id.external.is_external() {
+      return Ok(None);
+    }
+
+    // A `type` import attribute that selects a built-in module type beats `moduleTypes`. The
+    // resolved attributes include any `resolveId` override and are empty without
+    // `experimental.importAttributes`.
+    if resolved_id.attributes.module_type().is_some() {
       return Ok(None);
     }
 
@@ -110,7 +135,7 @@ impl Plugin for CopyModulePlugin {
   fn render_chunk_meta(&self) -> Option<PluginHookMeta> {
     // Run before users' render_chunk hooks to ensure:
     // - The placeholder IDs are replaced before any user hooks, so they won't see the placeholder IDs and won't interfere with our processing.
-    Some(PluginHookMeta { order: Some(PluginOrder::Pre) })
+    Some(PluginHookMeta { order: Some(PluginOrder::Pre), cache: None })
   }
 
   async fn render_chunk(

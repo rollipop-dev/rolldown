@@ -1,5 +1,6 @@
 // MARK: - Rollipop
-// See internal-docs/rollipop-lazy-imports/design.md
+// DEPRECATED: `lazyImports` is replaced by `import defer` (`experimental.importDefer`) and will be
+// removed. See internal-docs/rollipop-lazy-imports/design.md
 use rolldown_utils::pattern_filter::{FilterResult, StringOrRegex, filter};
 #[cfg(feature = "deserialize_bundler_options")]
 use schemars::JsonSchema;

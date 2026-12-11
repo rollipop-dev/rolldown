@@ -1,0 +1,11 @@
+---
+source: crates/rolldown_testing/src/integration_test.rs
+---
+# Errors
+
+## INVALID_OPTION
+
+```text
+[INVALID_OPTION] Invalid value for option "output.lazyImports" - it cannot be combined with "experimental.importDefer". `lazyImports` is deprecated: remove it and mark the imports to defer with `import defer` instead.
+
+```

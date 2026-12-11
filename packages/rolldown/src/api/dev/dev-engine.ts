@@ -9,6 +9,7 @@ import {
   type BindingResult,
   shutdownAsyncRuntime,
   startAsyncRuntime,
+  trackOutputExternalMemory,
 } from '../../binding.cjs';
 import type { InputOptions } from '../../options/input-options';
 import type { OutputOptions } from '../../options/output-options';
@@ -71,7 +72,7 @@ export class DevEngine {
     devOptions: DevOptions = {},
   ): Promise<DevEngine> {
     inputOptions = await PluginDriver.callOptionsHook(inputOptions);
-    const options = await createBundlerOptions(inputOptions, outputOptions, false);
+    const bundlerOptions = await createBundlerOptions(inputOptions, outputOptions, false);
 
     const userOnHmrUpdates = devOptions.onHmrUpdates;
     const bindingOnHmrUpdates: BindingDevOptions['onHmrUpdates'] = userOnHmrUpdates
@@ -97,6 +98,7 @@ export class DevEngine {
             userOnOutput(result);
             return;
           }
+          trackOutputExternalMemory(result.chunks, result.assets);
           userOnOutput(transformToRollupOutput(result));
         }
       : undefined;
@@ -105,6 +107,7 @@ export class DevEngine {
     const bindingOnAdditionalAssets: BindingDevOptions['onAdditionalAssets'] =
       userOnAdditionalAssets
         ? function (output) {
+            trackOutputExternalMemory(output.chunks, output.assets);
             userOnAdditionalAssets(transformToRollupOutput(output));
           }
         : undefined;
@@ -121,19 +124,14 @@ export class DevEngine {
       watch: devOptions.watch && {
         enabled: devOptions.watch.enabled,
         skipWrite: devOptions.watch.skipWrite,
-        usePolling: devOptions.watch.usePolling,
-        pollInterval: devOptions.watch.pollInterval,
-        useDebounce: devOptions.watch.useDebounce,
-        debounceDuration: devOptions.watch.debounceDuration,
-        compareContentsForPolling: devOptions.watch.compareContentsForPolling,
-        debounceTickRate: devOptions.watch.debounceTickRate,
+        watcher: devOptions.watch.watcher,
         include: normalizedStringOrRegex(devOptions.watch.include),
         exclude: normalizedStringOrRegex(devOptions.watch.exclude),
       },
       hotUpdate: devOptions.hotUpdate,
     };
 
-    const inner = new BindingDevEngine(options.bundlerOptions, bindingDevOptions);
+    const inner = new BindingDevEngine(bundlerOptions, bindingDevOptions);
 
     startAsyncRuntime();
 
@@ -219,8 +217,10 @@ export class DevEngine {
    * @param clientId - The client ID requesting this compilation
    * @returns The compiled chunk: its code plus the filename whose delivery the
    * dev server reports via {@link notifyPayloadDelivered}
+   * @throws The plugin's own error, since a lazy compile runs the full pipeline and is
+   * where a user plugin most often throws
    */
   async compileEntry(moduleId: string, clientId: string): Promise<BindingLazyChunkOutput> {
-    return this.#inner.compileEntry(moduleId, clientId);
+    return unwrapBindingResult(await this.#inner.compileEntry(moduleId, clientId));
   }
 }

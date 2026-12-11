@@ -1,0 +1,627 @@
+---
+source: crates/rolldown_testing/src/integration_test.rs
+---
+# warnings
+
+## IMPORT_IS_UNDEFINED
+
+```text
+[IMPORT_IS_UNDEFINED] Import `then` will always be undefined because there is no matching export in 'then.js'
+    ╭─[ main.js:13:15 ]
+    │
+ 13 │ result.then = thenOnly.then;
+    │               ──────┬──────  
+    │                     ╰──────── 
+────╯
+
+```
+
+# Assets
+
+## main.js
+
+```js
+(function(global) {
+// HIDDEN [\0rolldown/runtime.js]
+	//#region \0rollipop/runtime
+	var __rollipop_module_cache = {};
+	function __rollipop_require__(id) {
+	  var cached = __rollipop_module_cache[id];
+	  if (cached !== undefined) {
+	    if (cached.hasError) throw cached.error;
+	    return cached.exports;
+	  }
+	  var factory = __rollipop_modules__[id];
+	  if (factory === undefined) throw new Error('Module ' + id + ' is not registered');
+	  var module = __rollipop_module_cache[id] = { id: id, loaded: false, exports: {} };
+	  try {
+	    factory.call(module.exports, global, module, module.exports, __rollipop_require__);
+	  } catch (error) {
+	    module.hasError = true;
+	    module.error = error;
+	    throw error;
+	  }
+	  module.loaded = true;
+	  return module.exports;
+	}
+	__rollipop_require__.c = __rollipop_module_cache;
+	__rollipop_require__.o = function(obj, prop) {
+	  return Object.prototype.hasOwnProperty.call(obj, prop);
+	};
+	__rollipop_require__.d = function(exports, getters) {
+	  for (var key in getters) {
+	    if (__rollipop_require__.o(getters, key) && !__rollipop_require__.o(exports, key)) {
+	      Object.defineProperty(exports, key, { get: getters[key], enumerable: true });
+	    }
+	  }
+	};
+	__rollipop_require__.r = function(exports) {
+	  if (typeof Symbol !== 'undefined' && Symbol.toStringTag) {
+	    Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' });
+	  }
+	};
+	// `target` is a namespace built earlier for the same `mod`; only missing keys are added.
+	__rollipop_require__.t = function(mod, nodeMode, target) {
+	  if (target === undefined) {
+	    target = mod != null ? Object.create(Object.getPrototypeOf(mod)) : {};
+	    if (nodeMode || !mod || !mod.__esModule) Object.defineProperty(target, 'default', { value: mod, enumerable: true });
+	  }
+	  if (mod != null) {
+	    var keys = Object.getOwnPropertyNames(mod);
+	    for (var i = 0; i < keys.length; i++) {
+	      var key = keys[i];
+	      if (__rollipop_require__.o(target, key)) continue;
+	      (function(k) {
+	        var desc = Object.getOwnPropertyDescriptor(mod, k);
+	        Object.defineProperty(target, k, { get: function() { return mod[k] }, enumerable: !desc || desc.enumerable });
+	      })(key);
+	    }
+	  }
+	  return target;
+	};
+	__rollipop_require__.i = function(id, nodeMode) {
+	  var mod = __rollipop_require__(id);
+	  var module = __rollipop_module_cache[id];
+	  // A module that is still initializing (circular import) can gain exports later.
+	  if (module === undefined || module.loaded !== true) return __rollipop_require__.t(mod, nodeMode);
+	  var keyCount = mod != null ? Object.getOwnPropertyNames(mod).length : 0;
+	  if (module.nsSource !== mod) {
+	    module.nsSource = mod;
+	    module.ns = module.nodeNs = undefined;
+	  } else if (module.nsKeyCount !== keyCount) {
+	    // Keys added after load (an `init()` or a monkeypatch) must reach later importers.
+	    // `.t` skips keys the target already has, so this extends the shared objects in place.
+	    // A frozen or sealed namespace can't take keys; later importers get a new one.
+	    if (module.ns) {
+	      if (Object.isExtensible(module.ns)) __rollipop_require__.t(mod, 0, module.ns);
+	      else module.ns = undefined;
+	    }
+	    if (module.nodeNs) {
+	      if (Object.isExtensible(module.nodeNs)) __rollipop_require__.t(mod, 1, module.nodeNs);
+	      else module.nodeNs = undefined;
+	    }
+	  }
+	  module.nsKeyCount = keyCount;
+	  return nodeMode
+	    ? module.nodeNs || (module.nodeNs = __rollipop_require__.t(mod, nodeMode))
+	    : module.ns || (module.ns = __rollipop_require__.t(mod, nodeMode));
+	};
+	__rollipop_require__.re = function(exports, ns) {
+	  for (var key in ns) {
+	    if (key === 'default' || key === '__esModule' || __rollipop_require__.o(exports, key)) continue;
+	    (function(k) {
+	      Object.defineProperty(exports, k, { get: function() { return ns[k] }, enumerable: true });
+	    })(key);
+	  }
+	};
+	__rollipop_require__.e = function(id) {
+	  throw new Error('External module ' + id + ' is not available');
+	};
+	// `__rollipop_require__.z(id, mode)` returns the deferred namespace object of module `id`, for
+	// `import defer * as ns` and `import.defer()`. `mode` is omitted for an ESM module, `0` for
+	// Babel interop and `1` for Node interop of a CommonJS module. Each operation with a string key
+	// other than `then` evaluates the module and forwards to its namespace. A symbol key and `then`
+	// evaluate nothing, and `then` is always absent. Each module and mode has one object.
+	// See internal-docs/rollipop-import-defer/implementation.md
+	var __rollipop_deferred_ns = {};
+	__rollipop_require__.z = function(id, mode) {
+	  var cacheKey = (mode === undefined ? '' : mode) + ':' + id;
+	  var cached = __rollipop_deferred_ns[cacheKey];
+	  if (cached !== undefined) return cached;
+	  var ns;
+	  function load() {
+	    if (ns !== undefined) return ns;
+	    var value = mode === undefined ? __rollipop_require__(id) : __rollipop_require__.i(id, mode);
+	    // A module that is still evaluating (a cycle) is read through to its partial exports, as an
+	    // eager import is. The namespace is kept only once the module finished loading.
+	    if (__rollipop_module_cache[id].loaded === true) ns = value;
+	    return value;
+	  }
+	  function deferred(key) {
+	    return typeof key === 'string' && key !== 'then';
+	  }
+	  function own(value, key) {
+	    return value != null && __rollipop_require__.o(value, key);
+	  }
+	  var target = Object.create(null);
+	  if (typeof Symbol !== 'undefined' && Symbol.toStringTag) {
+	    Object.defineProperty(target, Symbol.toStringTag, { value: 'Deferred Module', configurable: true });
+	  }
+	  return (__rollipop_deferred_ns[cacheKey] = new Proxy(target, {
+	    get: function(t, key) {
+	      if (!deferred(key)) return t[key];
+	      var value = load();
+	      return own(value, key) ? value[key] : undefined;
+	    },
+	    has: function(t, key) {
+	      return deferred(key) ? own(load(), key) : key in t;
+	    },
+	    getOwnPropertyDescriptor: function(t, key) {
+	      if (!deferred(key)) return Object.getOwnPropertyDescriptor(t, key);
+	      var value = load();
+	      return own(value, key)
+	        ? { value: value[key], writable: true, enumerable: true, configurable: true }
+	        : undefined;
+	    },
+	    ownKeys: function(t) {
+	      var value = load();
+	      var keys = value != null ? Object.getOwnPropertyNames(value) : [];
+	      var result = [];
+	      for (var i = 0; i < keys.length; i++) if (keys[i] !== 'then') result.push(keys[i]);
+	      return result.concat(Object.getOwnPropertySymbols(t));
+	    },
+	    set: function() {
+	      return false;
+	    },
+	    defineProperty: function() {
+	      return false;
+	    },
+	    deleteProperty: function(t, key) {
+	      return deferred(key) ? !own(load(), key) : delete t[key];
+	    },
+	    setPrototypeOf: function(t, proto) {
+	      return proto === null;
+	    }
+	  }));
+	};
+	//#endregion
+	var __rollipop_modules__ = __rollipop_require__.m = {
+		7: function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// log.js
+			__rollipop_require__.r(__rollipop_exports__);
+			__rollipop_require__.d(__rollipop_exports__, { log: () => log });
+			const log = [];
+
+		},
+		2: function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// dep.js
+			__rollipop_require__.r(__rollipop_exports__);
+			__rollipop_require__.d(__rollipop_exports__, {
+				value: () => value,
+				getValue: () => getValue
+			});
+			var import_log_2_0_7 = __rollipop_require__(7);
+			import_log_2_0_7.log.push("dep");
+			const value = 1;
+			function getValue() {
+				return value;
+			}
+
+		},
+		3: function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// cjs.cjs
+			const { log } = __toCommonJS(__rollipop_require__(7));
+			log.push("cjs");
+			__rollipop_exports__.answer = 42;
+
+		},
+		4: function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// unused.js
+			__rollipop_require__.r(__rollipop_exports__);
+			__rollipop_require__.d(__rollipop_exports__, { value: () => value });
+			var import_log_4_0_7 = __rollipop_require__(7);
+			import_log_4_0_7.log.push("unused");
+			const value = "unused";
+
+		},
+		5: function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// then.js
+			__rollipop_require__.r(__rollipop_exports__);
+			var import_log_5_0_7 = __rollipop_require__(7);
+			import_log_5_0_7.log.push("then");
+
+		},
+		6: function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// touched.js
+			__rollipop_require__.r(__rollipop_exports__);
+			__rollipop_require__.d(__rollipop_exports__, { value: () => value });
+			var import_log_6_0_7 = __rollipop_require__(7);
+			import_log_6_0_7.log.push("touched");
+			const value = "touched";
+
+		},
+		8: function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// other.js
+			__rollipop_require__.r(__rollipop_exports__);
+			__rollipop_require__.d(__rollipop_exports__, { readDep: () => readDep });
+			var import_dep_8_0_2_deferred = __rollipop_require__.z(2);
+			function readDep() {
+				return import_dep_8_0_2_deferred;
+			}
+
+		},
+		9: function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// lazy.js
+			__rollipop_require__.r(__rollipop_exports__);
+			__rollipop_require__.d(__rollipop_exports__, { lazyValue: () => lazyValue });
+			var import_log_9_0_7 = __rollipop_require__(7);
+			import_log_9_0_7.log.push("lazy");
+			const lazyValue = "lazy";
+
+		},
+		1: function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// main.js
+			__rollipop_require__.r(__rollipop_exports__);
+			var import_dep_1_0_2_deferred = __rollipop_require__.z(2);
+			var import_cjs_1_1_3_deferred = __rollipop_require__.z(3, 0);
+			var import_unused_1_2_4_deferred = __rollipop_require__.z(4);
+			var import_then_1_3_5_deferred = __rollipop_require__.z(5);
+			var import_touched_1_4_6_deferred = __rollipop_require__.z(6);
+			var import_log_1_5_7 = __rollipop_require__(7);
+			var import_other_1_6_8 = __rollipop_require__(8);
+			const result = globalThis.__rollipop_import_defer = {};
+			result.initial = [...import_log_1_5_7.log];
+			result.then = import_then_1_3_5_deferred.then;
+			result.afterThen = [...import_log_1_5_7.log];
+			__rollipop_require__(6).value;
+			result.afterTouched = [...import_log_1_5_7.log];
+			result.value = __rollipop_require__(2).value;
+			result.call = __rollipop_require__(2).getValue();
+			result.afterValue = [...import_log_1_5_7.log];
+			result.sameObject = (0, import_other_1_6_8.readDep)() === import_dep_1_0_2_deferred;
+			result.keys = Object.keys(import_dep_1_0_2_deferred).sort();
+			result.has = "value" in import_dep_1_0_2_deferred && !("missing" in import_dep_1_0_2_deferred);
+			result.tag = Object.prototype.toString.call(import_unused_1_2_4_deferred) === "[object Deferred Module]";
+			result.cjsBefore = [...import_log_1_5_7.log];
+			result.cjsAnswer = __rollipop_require__.i(3).answer;
+			result.cjsDefaultAnswer = import_cjs_1_1_3_deferred.default.answer;
+			result.afterCjs = [...import_log_1_5_7.log];
+			result.dynamic = Promise.resolve().then(() => __rollipop_require__.z(9)).then((ns) => {
+				return {
+					before: [...import_log_1_5_7.log],
+					lazyValue: ns.lazyValue,
+					after: [...import_log_1_5_7.log]
+				};
+			});
+
+		}
+	};
+	__rollipop_require__(1);
+})(typeof globalThis !== 'undefined' ? globalThis : typeof global !== 'undefined' ? global : typeof window !== 'undefined' ? window : this);
+```
+
+# Variant: minified: [minify: true]
+
+## warnings
+
+### IMPORT_IS_UNDEFINED
+
+```text
+[IMPORT_IS_UNDEFINED] Import `then` will always be undefined because there is no matching export in 'then.js'
+    ╭─[ main.js:13:15 ]
+    │
+ 13 │ result.then = thenOnly.then;
+    │               ──────┬──────  
+    │                     ╰──────── 
+────╯
+
+```
+
+## Assets
+
+### main.js
+
+```js
+(function(e){var t=Object.defineProperty,n=Object.getOwnPropertyDescriptor,r=Object.getOwnPropertyNames,i=Object.prototype.hasOwnProperty,a=(e,a,o,s)=>{if(a&&typeof a==`object`||typeof a==`function`)for(let c of r(a))!i.call(e,c)&&c!==o&&(s=n(a,c),t(e,c,{get:s&&s.get&&!s.configurable?s.get:()=>a[c],enumerable:!s||s.enumerable}));return e},o=e=>i.call(e,`module.exports`)?e[`module.exports`]:a(t({},`__esModule`,{value:!0}),e),s=[],c=(e,t,n,r)=>(r={d:t,t:n&2},r.f=t=>{if(t===c)return r;var i=t&&t(c),a;if(r.s){if(r.s===1&&i&&r.a<i.a&&(i.a=r.a),a=u(r)){if(n&1)return r.p.catch(()=>{}),(async()=>{throw a[0]})();throw a[0]}return r.p}if(r.s=1,r.c=i,r.i=r.a=s.length,s.push(r),n&1){if(r.p=e(),r.s===3)return r.p}else{try{r.p=e()}catch(e){throw l(r.f,e)}r.b=1}if(r.a===r.i)do(a=s.pop()).r=r,a.s=a.b?2:4;while(a!==r);else i&&r.a<i.a&&(i.a=r.a);return r.p}),l=(e,t,n,r,i)=>{if(r=e(c),r.s===1&&r.t&&!n)(async()=>{await 0,r.s=3,r.e=t})();else if(r.s===1)do(i=s.pop()).s=3,i.e=t;while(i!==r);else r.s=3,r.e=t;return t},u=e=>e.s===3?[e.e]:e.r&&e.r.s===3?[e.r.e]:void 0,d={};function f(t){var n=d[t];if(n!==void 0){if(n.hasError)throw n.error;return n.exports}var r=m[t];if(r===void 0)throw Error(`Module `+t+` is not registered`);var i=d[t]={id:t,loaded:!1,exports:{}};try{r.call(i.exports,e,i,i.exports,f)}catch(e){throw i.hasError=!0,i.error=e,e}return i.loaded=!0,i.exports}f.c=d,f.o=function(e,t){return Object.prototype.hasOwnProperty.call(e,t)},f.d=function(e,t){for(var n in t)f.o(t,n)&&!f.o(e,n)&&Object.defineProperty(e,n,{get:t[n],enumerable:!0})},f.r=function(e){typeof Symbol<`u`&&Symbol.toStringTag&&Object.defineProperty(e,Symbol.toStringTag,{value:`Module`})},f.t=function(e,t,n){if(n===void 0&&(n=e==null?{}:Object.create(Object.getPrototypeOf(e)),!t&&e&&e.__esModule||Object.defineProperty(n,"default",{value:e,enumerable:!0})),e!=null)for(var r=Object.getOwnPropertyNames(e),i=0;i<r.length;i++){var a=r[i];f.o(n,a)||(function(t){var r=Object.getOwnPropertyDescriptor(e,t);Object.defineProperty(n,t,{get:function(){return e[t]},enumerable:!r||r.enumerable})})(a)}return n},f.i=function(e,t){var n=f(e),r=d[e];if(r===void 0||r.loaded!==!0)return f.t(n,t);var i=n==null?0:Object.getOwnPropertyNames(n).length;return r.nsSource===n?r.nsKeyCount!==i&&(r.ns&&(Object.isExtensible(r.ns)?f.t(n,0,r.ns):r.ns=void 0),r.nodeNs&&(Object.isExtensible(r.nodeNs)?f.t(n,1,r.nodeNs):r.nodeNs=void 0)):(r.nsSource=n,r.ns=r.nodeNs=void 0),r.nsKeyCount=i,t?r.nodeNs||=f.t(n,t):r.ns||=f.t(n,t)},f.re=function(e,t){for(var n in t)n==="default"||n==="__esModule"||f.o(e,n)||(function(n){Object.defineProperty(e,n,{get:function(){return t[n]},enumerable:!0})})(n)},f.e=function(e){throw Error(`External module `+e+` is not available`)};var p={};f.z=function(e,t){var n=(t===void 0?``:t)+`:`+e,r=p[n];if(r!==void 0)return r;var i;function a(){if(i!==void 0)return i;var n=t===void 0?f(e):f.i(e,t);return d[e].loaded===!0&&(i=n),n}function o(e){return typeof e==`string`&&e!==`then`}function s(e,t){return e!=null&&f.o(e,t)}var c=Object.create(null);return typeof Symbol<`u`&&Symbol.toStringTag&&Object.defineProperty(c,Symbol.toStringTag,{value:`Deferred Module`,configurable:!0}),p[n]=new Proxy(c,{get:function(e,t){if(!o(t))return e[t];var n=a();return s(n,t)?n[t]:void 0},has:function(e,t){return o(t)?s(a(),t):t in e},getOwnPropertyDescriptor:function(e,t){if(!o(t))return Object.getOwnPropertyDescriptor(e,t);var n=a();return s(n,t)?{value:n[t],writable:!0,enumerable:!0,configurable:!0}:void 0},ownKeys:function(e){for(var t=a(),n=t==null?[]:Object.getOwnPropertyNames(t),r=[],i=0;i<n.length;i++)n[i]!==`then`&&r.push(n[i]);return r.concat(Object.getOwnPropertySymbols(e))},set:function(){return!1},defineProperty:function(){return!1},deleteProperty:function(e,t){return o(t)?!s(a(),t):delete e[t]},setPrototypeOf:function(e,t){return t===null}})};var m=f.m={7:function(e,t,n,r){r.r(n),r.d(n,{log:()=>i});let i=[]},2:function(e,t,n,r){r.r(n),r.d(n,{value:()=>i,getValue:()=>a}),r(7).log.push(`dep`);let i=1;function a(){return 1}},3:function(e,t,n,r){let{log:i}=o(r(7));i.push(`cjs`),n.answer=42},4:function(e,t,n,r){r.r(n),r.d(n,{value:()=>i}),r(7).log.push(`unused`);let i=`unused`},5:function(e,t,n,r){r.r(n),r(7).log.push(`then`)},6:function(e,t,n,r){r.r(n),r.d(n,{value:()=>i}),r(7).log.push(`touched`);let i=`touched`},8:function(e,t,n,r){r.r(n),r.d(n,{readDep:()=>a});var i=r.z(2);function a(){return i}},9:function(e,t,n,r){r.r(n),r.d(n,{lazyValue:()=>i}),r(7).log.push(`lazy`);let i=`lazy`},1:function(e,t,n,r){r.r(n);var i=r.z(2),a=r.z(3,0),o=r.z(4),s=r.z(5);r.z(6);var c=r(7),l=r(8);let u=globalThis.__rollipop_import_defer={};u.initial=[...c.log],u.then=s.then,u.afterThen=[...c.log],r(6).value,u.afterTouched=[...c.log],u.value=r(2).value,u.call=r(2).getValue(),u.afterValue=[...c.log],u.sameObject=(0,l.readDep)()===i,u.keys=Object.keys(i).sort(),u.has=`value`in i&&!(`missing`in i),u.tag=Object.prototype.toString.call(o)===`[object Deferred Module]`,u.cjsBefore=[...c.log],u.cjsAnswer=r.i(3).answer,u.cjsDefaultAnswer=a.default.answer,u.afterCjs=[...c.log],u.dynamic=Promise.resolve().then(()=>r.z(9)).then(e=>({before:[...c.log],lazyValue:e.lazyValue,after:[...c.log]}))}};f(1)})(typeof globalThis<`u`?globalThis:typeof global<`u`?global:typeof window<`u`?window:this);
+```
+
+# Variant: profiler-names: [profiler_names: true]
+
+## warnings
+
+### IMPORT_IS_UNDEFINED
+
+```text
+[IMPORT_IS_UNDEFINED] Import `then` will always be undefined because there is no matching export in 'then.js'
+    ╭─[ main.js:13:15 ]
+    │
+ 13 │ result.then = thenOnly.then;
+    │               ──────┬──────  
+    │                     ╰──────── 
+────╯
+
+```
+
+## Assets
+
+### main.js
+
+```js
+(function(global) {
+// HIDDEN [\0rolldown/runtime.js]
+	//#region \0rollipop/runtime
+	var __rollipop_module_cache = {};
+	function __rollipop_require__(id) {
+	  var cached = __rollipop_module_cache[id];
+	  if (cached !== undefined) {
+	    if (cached.hasError) throw cached.error;
+	    return cached.exports;
+	  }
+	  var factory = __rollipop_modules__[id];
+	  if (factory === undefined) throw new Error('Module ' + id + ' is not registered');
+	  var module = __rollipop_module_cache[id] = { id: id, loaded: false, exports: {} };
+	  try {
+	    factory.call(module.exports, global, module, module.exports, __rollipop_require__);
+	  } catch (error) {
+	    module.hasError = true;
+	    module.error = error;
+	    throw error;
+	  }
+	  module.loaded = true;
+	  return module.exports;
+	}
+	__rollipop_require__.c = __rollipop_module_cache;
+	__rollipop_require__.o = function(obj, prop) {
+	  return Object.prototype.hasOwnProperty.call(obj, prop);
+	};
+	__rollipop_require__.d = function(exports, getters) {
+	  for (var key in getters) {
+	    if (__rollipop_require__.o(getters, key) && !__rollipop_require__.o(exports, key)) {
+	      Object.defineProperty(exports, key, { get: getters[key], enumerable: true });
+	    }
+	  }
+	};
+	__rollipop_require__.r = function(exports) {
+	  if (typeof Symbol !== 'undefined' && Symbol.toStringTag) {
+	    Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' });
+	  }
+	};
+	// `target` is a namespace built earlier for the same `mod`; only missing keys are added.
+	__rollipop_require__.t = function(mod, nodeMode, target) {
+	  if (target === undefined) {
+	    target = mod != null ? Object.create(Object.getPrototypeOf(mod)) : {};
+	    if (nodeMode || !mod || !mod.__esModule) Object.defineProperty(target, 'default', { value: mod, enumerable: true });
+	  }
+	  if (mod != null) {
+	    var keys = Object.getOwnPropertyNames(mod);
+	    for (var i = 0; i < keys.length; i++) {
+	      var key = keys[i];
+	      if (__rollipop_require__.o(target, key)) continue;
+	      (function(k) {
+	        var desc = Object.getOwnPropertyDescriptor(mod, k);
+	        Object.defineProperty(target, k, { get: function() { return mod[k] }, enumerable: !desc || desc.enumerable });
+	      })(key);
+	    }
+	  }
+	  return target;
+	};
+	__rollipop_require__.i = function(id, nodeMode) {
+	  var mod = __rollipop_require__(id);
+	  var module = __rollipop_module_cache[id];
+	  // A module that is still initializing (circular import) can gain exports later.
+	  if (module === undefined || module.loaded !== true) return __rollipop_require__.t(mod, nodeMode);
+	  var keyCount = mod != null ? Object.getOwnPropertyNames(mod).length : 0;
+	  if (module.nsSource !== mod) {
+	    module.nsSource = mod;
+	    module.ns = module.nodeNs = undefined;
+	  } else if (module.nsKeyCount !== keyCount) {
+	    // Keys added after load (an `init()` or a monkeypatch) must reach later importers.
+	    // `.t` skips keys the target already has, so this extends the shared objects in place.
+	    // A frozen or sealed namespace can't take keys; later importers get a new one.
+	    if (module.ns) {
+	      if (Object.isExtensible(module.ns)) __rollipop_require__.t(mod, 0, module.ns);
+	      else module.ns = undefined;
+	    }
+	    if (module.nodeNs) {
+	      if (Object.isExtensible(module.nodeNs)) __rollipop_require__.t(mod, 1, module.nodeNs);
+	      else module.nodeNs = undefined;
+	    }
+	  }
+	  module.nsKeyCount = keyCount;
+	  return nodeMode
+	    ? module.nodeNs || (module.nodeNs = __rollipop_require__.t(mod, nodeMode))
+	    : module.ns || (module.ns = __rollipop_require__.t(mod, nodeMode));
+	};
+	__rollipop_require__.re = function(exports, ns) {
+	  for (var key in ns) {
+	    if (key === 'default' || key === '__esModule' || __rollipop_require__.o(exports, key)) continue;
+	    (function(k) {
+	      Object.defineProperty(exports, k, { get: function() { return ns[k] }, enumerable: true });
+	    })(key);
+	  }
+	};
+	__rollipop_require__.e = function(id) {
+	  throw new Error('External module ' + id + ' is not available');
+	};
+	// `__rollipop_require__.z(id, mode)` returns the deferred namespace object of module `id`, for
+	// `import defer * as ns` and `import.defer()`. `mode` is omitted for an ESM module, `0` for
+	// Babel interop and `1` for Node interop of a CommonJS module. Each operation with a string key
+	// other than `then` evaluates the module and forwards to its namespace. A symbol key and `then`
+	// evaluate nothing, and `then` is always absent. Each module and mode has one object.
+	// See internal-docs/rollipop-import-defer/implementation.md
+	var __rollipop_deferred_ns = {};
+	__rollipop_require__.z = function(id, mode) {
+	  var cacheKey = (mode === undefined ? '' : mode) + ':' + id;
+	  var cached = __rollipop_deferred_ns[cacheKey];
+	  if (cached !== undefined) return cached;
+	  var ns;
+	  function load() {
+	    if (ns !== undefined) return ns;
+	    var value = mode === undefined ? __rollipop_require__(id) : __rollipop_require__.i(id, mode);
+	    // A module that is still evaluating (a cycle) is read through to its partial exports, as an
+	    // eager import is. The namespace is kept only once the module finished loading.
+	    if (__rollipop_module_cache[id].loaded === true) ns = value;
+	    return value;
+	  }
+	  function deferred(key) {
+	    return typeof key === 'string' && key !== 'then';
+	  }
+	  function own(value, key) {
+	    return value != null && __rollipop_require__.o(value, key);
+	  }
+	  var target = Object.create(null);
+	  if (typeof Symbol !== 'undefined' && Symbol.toStringTag) {
+	    Object.defineProperty(target, Symbol.toStringTag, { value: 'Deferred Module', configurable: true });
+	  }
+	  return (__rollipop_deferred_ns[cacheKey] = new Proxy(target, {
+	    get: function(t, key) {
+	      if (!deferred(key)) return t[key];
+	      var value = load();
+	      return own(value, key) ? value[key] : undefined;
+	    },
+	    has: function(t, key) {
+	      return deferred(key) ? own(load(), key) : key in t;
+	    },
+	    getOwnPropertyDescriptor: function(t, key) {
+	      if (!deferred(key)) return Object.getOwnPropertyDescriptor(t, key);
+	      var value = load();
+	      return own(value, key)
+	        ? { value: value[key], writable: true, enumerable: true, configurable: true }
+	        : undefined;
+	    },
+	    ownKeys: function(t) {
+	      var value = load();
+	      var keys = value != null ? Object.getOwnPropertyNames(value) : [];
+	      var result = [];
+	      for (var i = 0; i < keys.length; i++) if (keys[i] !== 'then') result.push(keys[i]);
+	      return result.concat(Object.getOwnPropertySymbols(t));
+	    },
+	    set: function() {
+	      return false;
+	    },
+	    defineProperty: function() {
+	      return false;
+	    },
+	    deleteProperty: function(t, key) {
+	      return deferred(key) ? !own(load(), key) : delete t[key];
+	    },
+	    setPrototypeOf: function(t, proto) {
+	      return proto === null;
+	    }
+	  }));
+	};
+	//#endregion
+	var __rollipop_modules__ = __rollipop_require__.m = {
+		"log.js": function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// log.js
+			__rollipop_require__.r(__rollipop_exports__);
+			__rollipop_require__.d(__rollipop_exports__, { log: () => log });
+			const log = [];
+
+		},
+		"dep.js": function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// dep.js
+			__rollipop_require__.r(__rollipop_exports__);
+			__rollipop_require__.d(__rollipop_exports__, {
+				value: () => value,
+				getValue: () => getValue
+			});
+			var import_log_2_0_7 = __rollipop_require__("log.js");
+			import_log_2_0_7.log.push("dep");
+			const value = 1;
+			function getValue() {
+				return value;
+			}
+
+		},
+		"cjs.cjs": function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// cjs.cjs
+			const { log } = __toCommonJS(__rollipop_require__("log.js"));
+			log.push("cjs");
+			__rollipop_exports__.answer = 42;
+
+		},
+		"unused.js": function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// unused.js
+			__rollipop_require__.r(__rollipop_exports__);
+			__rollipop_require__.d(__rollipop_exports__, { value: () => value });
+			var import_log_4_0_7 = __rollipop_require__("log.js");
+			import_log_4_0_7.log.push("unused");
+			const value = "unused";
+
+		},
+		"then.js": function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// then.js
+			__rollipop_require__.r(__rollipop_exports__);
+			var import_log_5_0_7 = __rollipop_require__("log.js");
+			import_log_5_0_7.log.push("then");
+
+		},
+		"touched.js": function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// touched.js
+			__rollipop_require__.r(__rollipop_exports__);
+			__rollipop_require__.d(__rollipop_exports__, { value: () => value });
+			var import_log_6_0_7 = __rollipop_require__("log.js");
+			import_log_6_0_7.log.push("touched");
+			const value = "touched";
+
+		},
+		"other.js": function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// other.js
+			__rollipop_require__.r(__rollipop_exports__);
+			__rollipop_require__.d(__rollipop_exports__, { readDep: () => readDep });
+			var import_dep_8_0_2_deferred = __rollipop_require__.z("dep.js");
+			function readDep() {
+				return import_dep_8_0_2_deferred;
+			}
+
+		},
+		"lazy.js": function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// lazy.js
+			__rollipop_require__.r(__rollipop_exports__);
+			__rollipop_require__.d(__rollipop_exports__, { lazyValue: () => lazyValue });
+			var import_log_9_0_7 = __rollipop_require__("log.js");
+			import_log_9_0_7.log.push("lazy");
+			const lazyValue = "lazy";
+
+		},
+		"main.js": function(global, module, __rollipop_exports__, __rollipop_require__) {
+		// main.js
+			__rollipop_require__.r(__rollipop_exports__);
+			var import_dep_1_0_2_deferred = __rollipop_require__.z("dep.js");
+			var import_cjs_1_1_3_deferred = __rollipop_require__.z("cjs.cjs", 0);
+			var import_unused_1_2_4_deferred = __rollipop_require__.z("unused.js");
+			var import_then_1_3_5_deferred = __rollipop_require__.z("then.js");
+			var import_touched_1_4_6_deferred = __rollipop_require__.z("touched.js");
+			var import_log_1_5_7 = __rollipop_require__("log.js");
+			var import_other_1_6_8 = __rollipop_require__("other.js");
+			const result = globalThis.__rollipop_import_defer = {};
+			result.initial = [...import_log_1_5_7.log];
+			result.then = import_then_1_3_5_deferred.then;
+			result.afterThen = [...import_log_1_5_7.log];
+			__rollipop_require__("touched.js").value;
+			result.afterTouched = [...import_log_1_5_7.log];
+			result.value = __rollipop_require__("dep.js").value;
+			result.call = __rollipop_require__("dep.js").getValue();
+			result.afterValue = [...import_log_1_5_7.log];
+			result.sameObject = (0, import_other_1_6_8.readDep)() === import_dep_1_0_2_deferred;
+			result.keys = Object.keys(import_dep_1_0_2_deferred).sort();
+			result.has = "value" in import_dep_1_0_2_deferred && !("missing" in import_dep_1_0_2_deferred);
+			result.tag = Object.prototype.toString.call(import_unused_1_2_4_deferred) === "[object Deferred Module]";
+			result.cjsBefore = [...import_log_1_5_7.log];
+			result.cjsAnswer = __rollipop_require__.i("cjs.cjs").answer;
+			result.cjsDefaultAnswer = import_cjs_1_1_3_deferred.default.answer;
+			result.afterCjs = [...import_log_1_5_7.log];
+			result.dynamic = Promise.resolve().then(() => __rollipop_require__.z("lazy.js")).then((ns) => {
+				return {
+					before: [...import_log_1_5_7.log],
+					lazyValue: ns.lazyValue,
+					after: [...import_log_1_5_7.log]
+				};
+			});
+
+		}
+	};
+	__rollipop_require__("main.js");
+})(typeof globalThis !== 'undefined' ? globalThis : typeof global !== 'undefined' ? global : typeof window !== 'undefined' ? window : this);
+```

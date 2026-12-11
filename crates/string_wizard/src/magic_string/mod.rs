@@ -25,12 +25,18 @@ use crate::{
 pub struct MagicStringOptions {
   pub filename: Option<String>,
   pub ignore_list: bool,
+  /// The resolution of a sourcemap that a caller generates from this instance without its own
+  /// `hires` value. `None` lets each caller use its own default.
+  #[cfg(feature = "sourcemap")]
+  pub hires: Option<crate::Hires>,
 }
 
 #[derive(Debug, Clone)]
 pub struct MagicString<'s> {
   filename: Option<String>,
   ignore_list: bool,
+  #[cfg(feature = "sourcemap")]
+  hires: Option<crate::Hires>,
   intro: VecDeque<CowStr<'s>>,
   outro: VecDeque<CowStr<'s>>,
   source: Cow<'s, str>,
@@ -46,6 +52,11 @@ pub struct MagicString<'s> {
   /// is the *whole* requested range, independent of how that range happens to be split into
   /// chunks, so a range that spans a split boundary still stores its full original text.
   stored_names: FxHashMap<String, u32>,
+
+  #[cfg(feature = "sourcemap")]
+  sourcemap_locations: Vec<u32>,
+  #[cfg(feature = "sourcemap")]
+  sourcemap_locations_sorted: bool,
 
   // This is used to speed up the search for the chunk that contains a given index.
   last_searched_chunk_idx: ChunkIdx,
@@ -83,8 +94,14 @@ impl<'text> MagicString<'text> {
       chunk_by_end: Default::default(),
       filename: options.filename,
       ignore_list: options.ignore_list,
+      #[cfg(feature = "sourcemap")]
+      hires: options.hires,
       guessed_indentor: OnceLock::default(),
       stored_names: FxHashMap::default(),
+      #[cfg(feature = "sourcemap")]
+      sourcemap_locations: Vec::new(),
+      #[cfg(feature = "sourcemap")]
+      sourcemap_locations_sorted: true,
       last_searched_chunk_idx: initial_chunk_idx,
     };
 
@@ -104,6 +121,12 @@ impl<'text> MagicString<'text> {
 
   pub fn ignore_list(&self) -> bool {
     self.ignore_list
+  }
+
+  /// See [`MagicStringOptions::hires`].
+  #[cfg(feature = "sourcemap")]
+  pub fn hires(&self) -> Option<crate::Hires> {
+    self.hires
   }
 
   /// Returns the length in UTF-8 bytes of the content within chunks (intro + content + outro

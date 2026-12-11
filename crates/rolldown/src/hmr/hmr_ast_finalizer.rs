@@ -3,8 +3,8 @@ use oxc::ast::ast::Str;
 use oxc::{
   allocator::IntoIn,
   ast::ast::{
-    self, ArrowFunctionBody, BindingIdentifier, ExportDefaultDeclarationKind, Expression,
-    IdentifierName, ObjectPropertyKind, Statement,
+    self, BindingIdentifier, ExportDefaultDeclarationKind, Expression, IdentifierName,
+    ObjectPropertyKind, Statement,
   },
   semantic::{IsGlobalReference, Scoping, SymbolId},
   span::{SPAN, Span},
@@ -13,6 +13,7 @@ use oxc::{
 use oxc::ast::builder::{AstBuilder, GetAstBuilder};
 use rolldown_common::{
   ExternalModule, ImportRecordIdx, ImportRecordMeta, IndexModules, Module, ModuleIdx, NormalModule,
+  is_lazy_proxy,
 };
 use rolldown_ecmascript::CJS_REQUIRE_REF_STR;
 use rolldown_ecmascript_utils::{
@@ -24,8 +25,9 @@ use rolldown_utils::{
   indexmap::{FxIndexMap, FxIndexSet},
 };
 use rustc_hash::FxHashMap;
+use std::fmt::Write as _;
 
-use crate::hmr::utils::{HmrAstBuilder, MODULE_EXPORTS_NAME_FOR_ESM};
+use crate::hmr::utils::{HmrAstBuilder, MODULE_EXPORTS_NAME_FOR_ESM, create_request_lazy_call};
 
 pub struct HmrAstFinalizer<'me, 'ast> {
   // Outside input
@@ -33,9 +35,6 @@ pub struct HmrAstFinalizer<'me, 'ast> {
   pub modules: &'me IndexModules,
   pub module: &'me NormalModule,
   pub use_pife_for_module_wrappers: bool,
-
-  // Each module has a unique index, which is used to generate something that needs to be unique.
-  pub unique_index: usize,
   pub stamp: u32,
 
   // --- Internal state
@@ -316,9 +315,7 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
     rec_id: ImportRecordIdx,
   ) -> &str {
     self.generated_static_import_infos.entry(importee_idx).or_insert_with(|| {
-      let importee = &self.modules[importee_idx];
-
-      format!("import_{}_{}{}", importee.repr_name(), self.unique_index, rec_id.raw())
+      hmr_import_binding_name(self.module.stable_id.as_str(), &self.modules[importee_idx], rec_id)
     })
   }
 
@@ -518,17 +515,30 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
         let name = scoping.symbol_name(named_export.local_binding);
         Expression::new_id_ref_expr(SPAN, name, self)
       };
-      // Use computed property syntax for non-identifier export names (e.g., 'rolldown:exports')
+      // Use computed property syntax for non-identifier export names (e.g., 'a-b')
       let computed = !is_validate_identifier_name(exported.as_str());
       ObjectPropertyKind::new_lazy_export_property(exported, expr, computed, self)
     }));
 
-    // construct `__export(ns_name, { prop_name: () => returned, ... })`
+    // The call is `__exportAll({ prop_name: () => returned, ... })`. For a module with
+    // `export * from`, the call is `__exportAll({ ... }, 2)`. `__exportAll` creates an object
+    // that accepts no new properties. Later, `__reExport` adds the exports of each
+    // `export * from` source to this object. The flag `2` keeps the object open (it accepts new
+    // properties).
+    // See internal-docs/runtime-helpers/implementation.md
+    let obj_arg =
+      ast::Argument::ObjectExpression(arg_obj_expr.into_in(self.ast_builder.allocator()));
+    let args = if self.re_export_all_dependencies.is_empty() {
+      oxc::allocator::Vec::from_iter_in([obj_arg], self)
+    } else {
+      let open_flag = ast::Argument::new_numeric_literal(SPAN, 2.0, None, self);
+      oxc::allocator::Vec::from_iter_in([obj_arg, open_flag], self)
+    };
     let export_call_expr = ast::Expression::new_call_expression(
       SPAN,
       Expression::new_identifier(SPAN, "__rolldown_runtime__.__exportAll", self),
       None,
-      [ast::Argument::ObjectExpression(arg_obj_expr.into_in(self.ast_builder.allocator()))],
+      args,
       false,
       self,
     );
@@ -558,129 +568,13 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
       return;
     };
 
-    // Handle lazy proxy modules - rewrite to mirror the proxy module's runtime contract.
-    //
-    // In a regular full build, scope finalizer rewrites `import('./foo')` to point at the
-    // proxy module's chunk URL. That chunk's content is `proxy-module-template.js`, which
-    // exposes `'rolldown:exports'` at the top level so consumers can do
-    // `.then(__unwrap_lazy_compilation_entry).then(m => m.X)`.
-    //
-    // In HMR partial bundles there's no separately bundled proxy chunk - the proxy module's
-    // body gets wrapped inside a `registerFactory` closure and its top-level `export` is lost.
-    // To keep the same surface as the full build, we rewrite the dynamic import to:
-    //
-    //   import(`/@vite/lazy?id=...&clientId=...`)
-    //     .then(() => __rolldown_runtime__.loadExports("<stable_proxy_id>"))
-    //
-    // After the partial bundle evaluates, the proxy module is registered under
-    // `<stable_proxy_id>` with a `'rolldown:exports'` getter (set up by `__exportAll` inside
-    // the init wrapper). Reading it back via `loadExports` yields the namespace object that
-    // the existing `__unwrap_lazy_compilation_entry` chain expects.
-    //
+    let is_node_mode = self.module.should_consider_node_esm_spec_for_dynamic_import();
+
     // TODO: hyf0 should switch to a more robust way to identify lazy proxy modules
-    if importee.id.contains("?rolldown-lazy=1") {
-      // Build: encodeURIComponent(importee.id)
-      let encode_call = ast::Expression::new_call_expression(
-        SPAN,
-        Expression::new_identifier(SPAN, "encodeURIComponent", self),
-        None,
-        [ast::Argument::new_string_literal(SPAN, Str::from_str_in(&importee.id, self), None, self)],
-        false,
-        self,
-      );
-
-      // Build template literal: `/@vite/lazy?id=${encodeURIComponent(importee.id)}&clientId=${__rolldown_runtime__.clientId}`
-      let url_expr = {
-        let quasis = oxc::allocator::Vec::from_iter_in(
-          [
-            ast::TemplateElement::new(
-              SPAN,
-              ast::TemplateElementValue { raw: Str::from("/@vite/lazy?id="), cooked: None },
-              false,
-              self,
-            ),
-            ast::TemplateElement::new(
-              SPAN,
-              ast::TemplateElementValue { raw: Str::from("&clientId="), cooked: None },
-              false,
-              self,
-            ),
-            ast::TemplateElement::new(
-              SPAN,
-              ast::TemplateElementValue { raw: Str::from(""), cooked: None },
-              true,
-              self,
-            ),
-          ],
-          self,
-        );
-        let expressions = oxc::allocator::Vec::from_iter_in(
-          [
-            encode_call,
-            Expression::new_member_access_expr("__rolldown_runtime__", "clientId", self),
-          ],
-          self,
-        );
-        ast::Expression::new_template_literal(SPAN, quasis, expressions, self)
-      };
-
-      // Build: import(`/@vite/lazy?id=...&clientId=...`)
-      let import_expr = ast::Expression::new_import_expression(SPAN, url_expr, None, None, self);
-
-      // Build: __rolldown_runtime__.loadExports("<stable_proxy_id>")
-      let load_exports_call = ast::Expression::new_call_expression(
-        SPAN,
-        Expression::new_identifier(SPAN, "__rolldown_runtime__.loadExports", self),
-        None,
-        [ast::Argument::new_string_literal(
-          SPAN,
-          Str::from_str_in(&importee.stable_id, self),
-          None,
-          self,
-        )],
-        false,
-        self,
-      );
-
-      // Build: () => __rolldown_runtime__.loadExports("<stable_proxy_id>")
-      let arrow_fn = ast::Expression::new_arrow_function_expression(
-        SPAN,
-        /* async */ false,
-        None,
-        ast::FormalParameters::boxed(
-          SPAN,
-          ast::FormalParameterKind::ArrowFormalParameters,
-          [],
-          None,
-          self,
-        ),
-        None,
-        ArrowFunctionBody::from(load_exports_call),
-        self,
-      );
-
-      // Build: import(...).then(() => __rolldown_runtime__.loadExports("..."))
-      let then_callee = Expression::new_static_member_expression(
-        SPAN,
-        import_expr,
-        ast::IdentifierName::new(SPAN, "then", self),
-        false,
-        self,
-      );
-
-      *it = ast::Expression::new_call_expression(
-        SPAN,
-        then_callee,
-        None,
-        [ast::Argument::from(arrow_fn)],
-        false,
-        self,
-      );
+    if is_lazy_proxy(&importee.id) {
+      *it = create_request_lazy_call(&importee.id, &importee.stable_id, is_node_mode, self);
       return;
     }
-
-    // FIXME: consider about CommonJS interop
-    let is_importee_cjs = importee.exports_kind == rolldown_common::ExportsKind::CommonJs;
 
     // __rolldown_runtime__.loadExports('./foo.js')
     // Use stable module ID for consistent runtime lookup
@@ -698,28 +592,12 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
       self,
     );
 
-    if is_importee_cjs {
-      let is_node_cjs = importee.def_format.is_commonjs();
-
-      let mut args =
-        oxc::allocator::Vec::from_value_in(ast::Argument::from(load_exports_call_expr), self);
-      if is_node_cjs {
-        args.push(ast::Argument::new_numeric_literal(
-          SPAN,
-          1.0,
-          None,
-          ast::NumberBase::Decimal,
-          self,
-        ));
-      }
-
-      // __rolldown_runtime__.__toDynamicImportESM(__rolldown_runtime__.loadExports('./foo.js'), node_mode)
-      load_exports_call_expr = ast::Expression::new_call_expression(
-        SPAN,
-        Expression::new_identifier(SPAN, "__rolldown_runtime__.__toDynamicImportESM", self),
-        None,
-        args,
-        false,
+    if importee.exports_kind.is_commonjs() {
+      // __rolldown_runtime__.__toESM(__rolldown_runtime__.loadExports('./foo.js')[, 1])
+      load_exports_call_expr = Expression::new_to_esm_wrapper(
+        Expression::new_identifier(SPAN, "__rolldown_runtime__.__toESM", self),
+        load_exports_call_expr,
+        is_node_mode,
         self,
       );
     }
@@ -899,4 +777,68 @@ impl<'ast> GetAllocator<'ast> for HmrAstFinalizer<'_, 'ast> {
 
 pub struct NamedExport {
   pub local_binding: SymbolId,
+}
+
+/// The name that holds an importee's namespace in an HMR factory.
+///
+/// The name must not depend on the module's place in the payload, because the same factory
+/// code goes into many payloads:
+///
+/// - A normal importee is a `var` inside the importer's factory. The map that calls this is
+///   keyed by importee, so the first record id alone keeps the name unique there.
+/// - An external importee is an `import * as` at the payload top level, which all modules of
+///   the payload share. So its name also holds the importer's stable id, escaped with no `_`,
+///   so the first `_` ends it. The `import$` prefix keeps it apart from the `var` names.
+fn hmr_import_binding_name(
+  importer_stable_id: &str,
+  importee: &Module,
+  rec_id: ImportRecordIdx,
+) -> String {
+  match importee {
+    Module::Normal(_) => format!("import_{}_{}", importee.repr_name(), rec_id.raw()),
+    Module::External(_) => {
+      external_import_binding_name(importer_stable_id, rec_id.raw(), importee.repr_name())
+    }
+  }
+}
+
+/// `import$<escaped importer id>_<rec>_<importee repr>`. The escape keeps ASCII letters and
+/// digits and writes every other byte as `$` plus two hex digits. `$` itself is escaped too,
+/// so two different importer ids never give the same text.
+fn external_import_binding_name(importer_stable_id: &str, rec: u32, importee_repr: &str) -> String {
+  let mut name = String::from("import$");
+  for byte in importer_stable_id.bytes() {
+    if byte.is_ascii_alphanumeric() {
+      name.push(char::from(byte));
+    } else {
+      write!(name, "${byte:02x}").unwrap();
+    }
+  }
+  write!(name, "_{rec}_{importee_repr}").unwrap();
+  name
+}
+
+#[cfg(test)]
+mod tests {
+  use super::external_import_binding_name;
+
+  fn external_binding_name(importer: &str, rec: u32) -> String {
+    external_import_binding_name(importer, rec, "react")
+  }
+
+  #[test]
+  fn hmr_import_binding_name_escapes_the_importer_id() {
+    assert_eq!(external_binding_name("src/a.js", 0), "import$src$2fa$2ejs_0_react");
+    assert_eq!(external_binding_name("a_$b", 3), "import$a$5f$24b_3_react");
+  }
+
+  #[test]
+  fn hmr_import_binding_name_is_unique_per_importer_and_record() {
+    assert_ne!(external_binding_name("src/a.js", 12), external_binding_name("src/a1.js", 2));
+    assert_ne!(external_binding_name("a$2e", 0), external_binding_name("a.", 0));
+    assert_ne!(
+      external_import_binding_name("a", 1, "b_2_c"),
+      external_import_binding_name("a_1_b", 2, "c")
+    );
+  }
 }

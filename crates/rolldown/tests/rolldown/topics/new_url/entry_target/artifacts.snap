@@ -1,0 +1,23 @@
+---
+source: crates/rolldown_testing/src/integration_test.rs
+---
+# Assets
+
+## assets/worker-DRpqqhXV.js
+
+## main.js
+
+```js
+// main.js
+const workerUrl = new URL("assets/worker-DRpqqhXV.js", import.meta.url);
+export { workerUrl };
+
+```
+
+## worker.js
+
+```js
+// worker.js
+globalThis.workerExecuted = true;
+
+```

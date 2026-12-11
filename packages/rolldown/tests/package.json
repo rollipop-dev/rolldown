@@ -37,8 +37,9 @@
     "@swc/core": "1.16.2",
     "@swc/plugin-remove-console": "14.0.0",
     "@types/node": "catalog:",
-    "source-map-js": "^1.2.1",
+    "source-map-js": "^1.3.0",
     "swc-plugin-coverage-instrument": "0.0.33",
+    "terser": "catalog:rollup-tests",
     "tsx": "catalog:"
   }
 }

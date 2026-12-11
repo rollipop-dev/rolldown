@@ -196,7 +196,7 @@ postFooter: option, sync
 augmentChunkHash(/reference/Interface.Plugin#augmentchunkhash): sequential, async
 generateBundle(/reference/Interface.Plugin#generatebundle): sequential, sync
 writeBundle(/reference/Interface.Plugin#writebundle): parallel, sync
-renderError(/reference/Interface.Plugin#rendererror): parallel, sync
+renderError(/reference/Interface.Plugin#rendererror): parallel, async
 closeBundle(/reference/Interface.Plugin#closebundle): parallel, sync
 beforeImportMeta: invisible
 beforeAddons: invisible
@@ -291,3 +291,7 @@ Rollup does not check a plugin's sourcemap against its own `sources` and `names`
 Failed to convert json sourcemap to struct
 Reference to non-existing source at position 1
 ```
+
+### Import Attributes
+
+Rollup 4 passes import attributes to plugin hooks. Rolldown only does this when `experimental.importAttributes` is on, and then follows Rollup 5. The option is off by default, so hooks get `{}` and the attributes that `resolveId` returns are ignored. See [Import Attributes](/in-depth/import-attributes).

@@ -2,12 +2,15 @@ use std::sync::OnceLock;
 
 use oxc::semantic::SymbolId;
 use oxc_index::IndexVec;
-use petgraph::graph::{DiGraph, NodeIndex};
-use rolldown_common::{
-  ConstExportMeta, ConstantValue, GetLocalDb, IndexModules, ModuleIdx, Specifier, StmtEvalFlags,
-  StmtInfoIdx, SymbolOrMemberExprRef, SymbolRef, SymbolRefDb,
+use petgraph::{
+  graph::{DiGraph, NodeIndex},
+  visit::{Dfs, Reversed},
 };
-use rolldown_utils::rayon::{IntoParallelRefIterator, ParallelIterator};
+use rolldown_common::{
+  ConstExportMeta, ConstantValue, ExportsKind, GetLocalDb, IndexModules, ModuleIdx, Specifier,
+  StmtEvalFlags, StmtInfoIdx, SymbolOrMemberExprRef, SymbolRef, SymbolRefDb,
+};
+use rolldown_utils::{IndexBitSet, index_vec_ext::IndexVecExt as _, rayon::ParallelIterator};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -17,16 +20,24 @@ use crate::{
 
 use super::LinkStage;
 
-/// Static-import components, shared by the link-time analyzer runs. Build them only when a
-/// lookup needs to check an imported constant, and use iterative DFS to handle deep graphs.
+/// Static-import components shared by link-time cycle checks, initialized on first use.
+/// Iterative DFS handles deep graphs.
 #[derive(Debug, Default)]
 pub(super) struct ImportCycles {
-  components: OnceLock<IndexVec<ModuleIdx, ModuleIdx>>,
+  components: OnceLock<Components>,
+}
+
+#[derive(Debug)]
+struct Components {
+  /// One module of the component of each module.
+  representatives: IndexVec<ModuleIdx, ModuleIdx>,
+  /// Whether each module is in a cycle or can reach an external module.
+  imports_may_run_later: IndexBitSet<ModuleIdx>,
 }
 
 impl ImportCycles {
-  fn same_cycle(&self, modules: &IndexModules, importer: ModuleIdx, exporter: ModuleIdx) -> bool {
-    let components = self.components.get_or_init(|| {
+  fn components(&self, modules: &IndexModules) -> &Components {
+    self.components.get_or_init(|| {
       let mut graph = DiGraph::<(), ()>::with_capacity(modules.len(), 0);
       for _ in modules {
         graph.add_node(());
@@ -42,24 +53,61 @@ impl ImportCycles {
           }
         }
       }
-      let mut components = (0..modules.len()).map(ModuleIdx::new).collect::<IndexVec<_, _>>();
+      let mut representatives = (0..modules.len()).map(ModuleIdx::new).collect::<IndexVec<_, _>>();
+      let mut imports_may_run_later = IndexBitSet::new(modules.len());
       for component in petgraph::algo::kosaraju_scc(&graph) {
         let representative = ModuleIdx::new(component[0].index());
+        let is_cycle = component.len() > 1;
         for node in component {
-          components[ModuleIdx::new(node.index())] = representative;
+          let module_idx = ModuleIdx::new(node.index());
+          representatives[module_idx] = representative;
+          if is_cycle {
+            imports_may_run_later.set_bit(module_idx);
+          }
         }
       }
-      components
-    });
-    components[importer] == components[exporter]
+      // An external module can import emitted modules and complete a cycle we cannot see.
+      let reverse_graph = Reversed(&graph);
+      let mut dfs = Dfs::empty(reverse_graph);
+      dfs.stack.extend(
+        modules.iter().filter_map(|module| {
+          module.is_external().then_some(NodeIndex::new(module.idx().index()))
+        }),
+      );
+      while let Some(node) = dfs.next(reverse_graph) {
+        imports_may_run_later.set_bit(ModuleIdx::new(node.index()));
+      }
+      Components { representatives, imports_may_run_later }
+    })
+  }
+
+  pub(super) fn same_cycle(
+    &self,
+    modules: &IndexModules,
+    importer: ModuleIdx,
+    exporter: ModuleIdx,
+  ) -> bool {
+    let representatives = &self.components(modules).representatives;
+    representatives[importer] == representatives[exporter]
+  }
+
+  /// Whether the static imports of `module` finish before its own code runs, regardless of
+  /// which entry loads first.
+  /// See `internal-docs/linking/module-execution-order/implementation.md`.
+  pub(super) fn imports_finish_before_evaluation(
+    &self,
+    modules: &IndexModules,
+    module: ModuleIdx,
+  ) -> bool {
+    !self.components(modules).imports_may_run_later.has_bit(module)
   }
 }
 
 /// Link-time [`ConstantSymbolLookup`] for one module, for analyzer runs after the link stage binds
 /// the imports.
 ///
-/// A binding resolves only when its canonical declaration is a `const` that ran before the analyzed
-/// statement: a local binding when every declaring statement precedes `stmt_idx`, an import when
+/// A binding resolves only when its canonical declaration is a `const` or an
+/// `export default <expression>` that ran before the analyzed statement: a local binding when every declaring statement precedes `stmt_idx`, an import when
 /// the exporter runs before this module and is outside its import cycle. DFS ordering within a
 /// cycle depends on the entry path, so it cannot rule out TDZ failures.
 /// See `internal-docs/linking/module-execution-order/implementation.md`.
@@ -74,17 +122,24 @@ pub(super) struct LinkedConstantLookup<'a> {
 }
 
 impl LinkedConstantLookup<'_> {
-  /// Returns the canonical `const` declaration behind `symbol_ref` and its value.
+  /// Returns the canonical declaration behind `symbol_ref` and its value when it is a `const` or an
+  /// `export default <expression>`.
   fn canonical_constant(&self, symbol_ref: SymbolRef) -> Option<(SymbolRef, &ConstantValue)> {
     let canonical_ref = self.symbols.canonical_ref_for(symbol_ref);
     let meta = self.constants.get(&canonical_ref)?;
-    let is_const = self
-      .symbols
-      .local_db(canonical_ref.owner)
-      .ast_scopes
-      .scoping()
-      .symbol_flags(canonical_ref.symbol)
-      .is_const_variable();
+    // `export default <expression>` binds a name that no code can assign.
+    let is_default_export_expression = self.modules[canonical_ref.owner]
+      .as_normal()
+      .is_some_and(|module| module.ecma_view.default_export_ref == canonical_ref)
+      && self.symbols.is_facade_symbol(canonical_ref);
+    let is_const = is_default_export_expression
+      || self
+        .symbols
+        .local_db(canonical_ref.owner)
+        .ast_scopes
+        .scoping()
+        .symbol_flags(canonical_ref.symbol)
+        .is_const_variable();
     is_const.then_some((canonical_ref, &meta.value))
   }
 
@@ -122,8 +177,9 @@ impl ConstantSymbolLookup for LinkedConstantLookup<'_> {
 }
 
 impl LinkStage<'_> {
-  /// Re-analyze the statements that the scanner flagged `UnknownSideEffect` because they coerce an
-  /// imported binding. `global_constant_symbol_map` knows those constants now (#10817). This pass
+  /// Re-analyze the statements that the scanner flagged `UnknownSideEffect` and that read an imported
+  /// constant, such as a coercion of it (#10817) or an `if` whose test it decides.
+  /// `global_constant_symbol_map` knows those constants now. This pass
   /// only relaxes flags. It records the relaxed modules, so `recompute_analyzed_side_effects`
   /// rebuilds their verdicts before `reference_needed_symbols` runs.
   #[tracing::instrument(level = "debug", skip_all)]
@@ -133,11 +189,10 @@ impl LinkStage<'_> {
     }
 
     let refined_flags: Vec<(ModuleIdx, Vec<(StmtInfoIdx, StmtEvalFlags)>)> = self
-      .module_table
-      .modules
-      .par_iter()
-      .filter_map(|module| {
-        let module = module.as_normal()?;
+      .ast_table
+      .par_iter_mut_enumerated()
+      .filter_map(|(module_idx, ast)| {
+        let module = self.module_table[module_idx].as_normal()?;
         let lookup_for_stmt = |stmt_idx| LinkedConstantLookup {
           module_idx: module.idx,
           stmt_idx,
@@ -169,37 +224,39 @@ impl LinkStage<'_> {
           return None;
         }
 
-        let ast = self.ast_table[module.idx].as_ref()?;
+        let program = ast.as_mut()?.program();
         let ast_scopes = &self.symbols.local_db(module.idx).ast_scopes;
         // The scanner does not persist its `add_star_import` set, so rebuild it here.
         let namespace_object_symbol_ids: FxHashSet<SymbolId> = module
           .named_imports
           .iter()
           .filter_map(|(local_ref, named_import)| {
-            matches!(named_import.imported, Specifier::Star).then_some(local_ref.symbol)
+            // A property read on a deferred namespace evaluates the deferred module.
+            (matches!(named_import.imported, Specifier::Star)
+              && !module.import_records[named_import.record_idx].is_defer_phase())
+            .then_some(local_ref.symbol)
           })
           .collect();
-        let refined = ast.program.with_dependent(|_owner, dep| {
-          candidates
-            .into_iter()
-            .filter_map(|stmt_idx| {
-              // `stmt_infos[0]` is the namespace statement. The program body starts at index 1.
-              let stmt = &dep.program.body[stmt_idx.index() - 1];
-              let constants = lookup_for_stmt(stmt_idx);
-              let flags = StmtEvalAnalyzer::new(
-                ast_scopes,
-                self.flat_options,
-                self.options,
-                None,
-                Some(&namespace_object_symbol_ids),
-                Some(&constants),
-              )
-              .analyze_stmt(stmt)
-              .tree_shaking_flags();
-              (!flags.has_side_effect_for_tree_shaking()).then_some((stmt_idx, flags))
-            })
-            .collect::<Vec<_>>()
-        });
+        let refined = candidates
+          .into_iter()
+          .filter_map(|stmt_idx| {
+            // `stmt_infos[0]` is the namespace statement. The program body starts at index 1.
+            let stmt = &program.body[stmt_idx.index() - 1];
+            let constants = lookup_for_stmt(stmt_idx);
+            let flags = StmtEvalAnalyzer::new(
+              ast_scopes,
+              self.flat_options,
+              self.options,
+              None,
+              Some(&namespace_object_symbol_ids),
+              Some(&constants),
+            )
+            .with_top_level_return_ends_module(!matches!(module.exports_kind, ExportsKind::Esm))
+            .analyze_stmt(stmt)
+            .tree_shaking_flags();
+            (!flags.has_side_effect_for_tree_shaking()).then_some((stmt_idx, flags))
+          })
+          .collect::<Vec<_>>();
         (!refined.is_empty()).then_some((module.idx, refined))
       })
       .collect();

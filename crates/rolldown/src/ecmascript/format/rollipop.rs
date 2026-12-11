@@ -12,6 +12,7 @@ use crate::{
 
 use super::utils::{is_use_strict_directive, render_chunk_directives};
 
+use crate::rollipop::import_defer::{ROLLIPOP_DEFER_RUNTIME, has_deferred_imports};
 use crate::rollipop::{
   ROLLIPOP_EXPORTS_NAME, ROLLIPOP_GLOBAL_NAME, ROLLIPOP_LAZY_NAME, ROLLIPOP_LAZY_RUNTIME,
   ROLLIPOP_MODULE_NAME, ROLLIPOP_MODULES_NAME, ROLLIPOP_REQUIRE_NAME, is_lazy_imports_enabled,
@@ -50,7 +51,11 @@ pub fn render_rollipop<'code>(
 
   source_joiner.append_source(concat_string!("(function(", ROLLIPOP_GLOBAL_NAME, ") {"));
   render_runtime_module(ctx, module_sources, &mut source_joiner);
-  render_rollipop_runtime(&mut source_joiner, is_lazy_imports_enabled(ctx.options));
+  render_rollipop_runtime(
+    &mut source_joiner,
+    is_lazy_imports_enabled(ctx.options),
+    has_deferred_imports(ctx.link_output.module_table.modules.iter()),
+  );
   if ctx.options.is_dev_mode_enabled()
     && let Some(prelude) = crate::hmr::module_graph_delta::render_register_graph_source(
       &ctx.link_output.module_table,
@@ -97,13 +102,12 @@ fn render_module_factories<'code>(
   let lazy_imports = is_lazy_imports_enabled(ctx.options);
   let mut modules = module_sources
     .iter()
-    .filter_map(|RenderedModuleSource { module_idx, sources, .. }| {
+    .filter_map(|RenderedModuleSource { module_idx, declarations, body }| {
       if *module_idx == ctx.link_output.runtime.id() {
         return None;
       }
-      let sources = sources.as_ref()?;
       let module = ctx.link_output.module_table[*module_idx].as_normal()?;
-      Some((module, sources))
+      Some((module, declarations.iter().chain(body)))
     })
     .peekable();
 
@@ -127,7 +131,7 @@ fn render_module_factories<'code>(
       },
       ") {"
     ));
-    append_module_sources(sources.as_ref(), source_joiner);
+    append_module_sources(sources, source_joiner);
     source_joiner.append_source(if modules.peek().is_some() { "\t\t}," } else { "\t\t}" });
   }
   source_joiner.append_source("\t};");
@@ -164,21 +168,26 @@ fn render_runtime_module<'code>(
   module_sources: &'code [RenderedModuleSource],
   source_joiner: &mut SourceJoiner<'code>,
 ) {
-  let Some(RenderedModuleSource { sources: Some(sources), .. }) =
+  let Some(RenderedModuleSource { declarations, body, .. }) =
     module_sources.iter().find(|source| source.module_idx == ctx.link_output.runtime.id())
   else {
     return;
   };
-  for source in sources.as_ref() {
+  for source in declarations.iter().chain(body) {
     source_joiner.append_source(source);
   }
 }
 
-fn render_rollipop_runtime(source_joiner: &mut SourceJoiner<'_>, lazy_imports: bool) {
+fn render_rollipop_runtime(
+  source_joiner: &mut SourceJoiner<'_>,
+  lazy_imports: bool,
+  deferred_imports: bool,
+) {
   source_joiner.append_source("\t//#region \\0rollipop/runtime");
   let base = rollipop_runtime(lazy_imports);
-  let runtimes: &[&str] =
-    if lazy_imports { &[base.as_ref(), ROLLIPOP_LAZY_RUNTIME] } else { &[base.as_ref()] };
+  let runtimes = std::iter::once(base.as_ref())
+    .chain(lazy_imports.then_some(ROLLIPOP_LAZY_RUNTIME))
+    .chain(deferred_imports.then_some(ROLLIPOP_DEFER_RUNTIME));
   for runtime in runtimes {
     for line in runtime.trim_end_matches('\n').lines() {
       source_joiner.append_source(concat_string!("\t", line));
@@ -188,7 +197,7 @@ fn render_rollipop_runtime(source_joiner: &mut SourceJoiner<'_>, lazy_imports: b
 }
 
 fn append_module_sources<'code>(
-  sources: &'code [Box<dyn Source + Send + Sync>],
+  sources: impl Iterator<Item = &'code Box<dyn Source + Send + Sync>>,
   source_joiner: &mut SourceJoiner<'code>,
 ) {
   for source in sources {

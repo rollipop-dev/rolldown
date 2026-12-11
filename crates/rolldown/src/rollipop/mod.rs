@@ -1,11 +1,13 @@
 mod constants;
 pub mod export_reads;
 mod hmr;
+pub mod import_defer;
 
 pub use constants::HMR_RUNTIME_NAME;
 pub use hmr::wrap_hmr_patch;
 
 pub const ROLLIPOP_RUNTIME: &str = include_str!("../runtime/rollipop-runtime.js");
+// DEPRECATED: `lazyImports` is replaced by `import defer` and will be removed with this runtime.
 // See internal-docs/rollipop-lazy-imports/implementation.md
 pub const ROLLIPOP_LAZY_RUNTIME: &str = include_str!("../runtime/rollipop-runtime-lazy.js");
 

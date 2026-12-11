@@ -203,6 +203,7 @@ export default {
 ```
 
 By using the above codeSplitting option, the output will look like this:
+
 :::code-group
 
 ```js [output-hash0.js]
@@ -234,6 +235,7 @@ export { ... };
 ```
 
 :::
+
 Now, the libraries are split into separate chunks, and the browser can download them in parallel. This can significantly improve the loading performance of your application, especially if the libraries are large.
 
 ## Limitations
@@ -405,9 +407,9 @@ If you don't want this behavior, you could use [`codeSplitting.includeDependenci
 
 :::warning Caveats
 
-With `includeDependenciesRecursively: false`, depended modules of a group might be left in the entry chunks. It's invalid to export non-entry module from an entry chunk. To avoid this, Rolldown will implicitly set `preserveEntrySignatures: 'allow-extension'` if you didn't set it explicitly.
+With `includeDependenciesRecursively: false`, a group's dependencies can stay in an entry chunk. If you omit [`preserveEntrySignatures`](/reference/InputOptions.preserveEntrySignatures), Rolldown warns and uses `'allow-extension'`.
 
-- [`InputOptions.preserveEntrySignatures: false | 'allow-extension'`](/reference/InputOptions.preserveEntrySignatures)
+Non-recursive groups support `preserveEntrySignatures: false` and `'allow-extension'`. To use `'strict'`, enable [`strictExecutionOrder`](/reference/OutputOptions.strictExecutionOrder). Rolldown rejects `'exports-only'` with non-recursive groups.
 
 `includeDependenciesRecursively: false` increases the chance of generating invalid output code. If you encounter issues due to execution order or circular dependencies, consider enabling:
 

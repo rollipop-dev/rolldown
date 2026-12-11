@@ -143,6 +143,17 @@ impl Deref for AstFactory<'_> {
   }
 }
 
+/// Whether the current node is the object of `ns.then` or `ns["then"]`.
+fn is_then_member_read(ctx: &oxc_traverse::TraverseCtx<'_, ()>) -> bool {
+  match ctx.parent() {
+    Ancestor::StaticMemberExpressionObject(member) => member.property().name == "then",
+    Ancestor::ComputedMemberExpressionObject(member) => {
+      matches!(member.expression(), Expression::StringLiteral(lit) if lit.value == "then")
+    }
+    _ => false,
+  }
+}
+
 #[derive(Clone, Copy)]
 pub enum RollipopRuntimeIdMode {
   Numeric,
@@ -182,6 +193,9 @@ pub struct RollipopAstFinalizer<'me, 'ast> {
   lazy_imports: Option<LazyImportsState>,
   /// `None` in dev mode and for the runtime module.
   direct_cjs_reads: Option<DirectCjsReadsState>,
+  /// Bindings of deferred namespaces (`import defer * as ns`), keyed by importee.
+  /// See internal-docs/rollipop-import-defer/implementation.md
+  deferred_namespaces: FxHashMap<ModuleIdx, String>,
 }
 
 // See internal-docs/rollipop-lazy-imports/implementation.md
@@ -299,6 +313,7 @@ impl<'me, 'ast> RollipopAstFinalizer<'me, 'ast> {
       used_binding_names: FxHashSet::default(),
       lazy_imports,
       direct_cjs_reads,
+      deferred_namespaces: FxHashMap::default(),
     }
   }
 
@@ -331,13 +346,7 @@ impl<'me, 'ast> RollipopAstFinalizer<'me, 'ast> {
         &self.ast_factory,
       )
     } else {
-      Expression::new_numeric_literal(
-        SPAN,
-        f64::from(module.idx().raw()),
-        None,
-        ast::NumberBase::Decimal,
-        &self.ast_factory,
-      )
+      Expression::new_numeric_literal(SPAN, f64::from(module.idx().raw()), None, &self.ast_factory)
     }
   }
 
@@ -406,7 +415,6 @@ impl<'me, 'ast> RollipopAstFinalizer<'me, 'ast> {
         SPAN,
         mode,
         None,
-        ast::NumberBase::Decimal,
         &self.ast_factory,
       )));
     }
@@ -429,7 +437,6 @@ impl<'me, 'ast> RollipopAstFinalizer<'me, 'ast> {
         SPAN,
         mode,
         None,
-        ast::NumberBase::Decimal,
         &self.ast_factory,
       )));
     }
@@ -465,6 +472,51 @@ impl<'me, 'ast> RollipopAstFinalizer<'me, 'ast> {
       Some(Interop::Babel) => Some(0.0),
       Some(Interop::Node) => Some(1.0),
     }
+  }
+
+  /// `__rollipop_require__.z(id[, mode])`, the deferred namespace object of a bundled module.
+  /// `mode` is the same as for `__rollipop_require__.l`.
+  /// See internal-docs/rollipop-import-defer/implementation.md
+  fn deferred_namespace_call(
+    &self,
+    importee: &Module,
+    interop: Option<&Interop>,
+  ) -> Expression<'ast> {
+    self.require_helper_call("z", importee, Self::lazy_holder_mode(interop))
+  }
+
+  /// Declares the deferred namespace of `importee` for `import defer * as ns` (once per
+  /// importee) and returns its binding name and declaration.
+  fn create_deferred_namespace_binding(
+    &mut self,
+    importee: &NormalModule,
+    rec_id: ImportRecordIdx,
+    span: Span,
+  ) -> (String, Option<Statement<'ast>>) {
+    if let Some(name) = self.deferred_namespaces.get(&importee.idx) {
+      return (name.clone(), None);
+    }
+    let base = format!("{}_deferred", self.binding_name_for_import(importee.idx, rec_id));
+    let mut name = base.clone();
+    let mut count = 1u32;
+    while !self.used_binding_names.insert(name.clone()) {
+      name = format!("{base}${count}");
+      count += 1;
+    }
+    self.deferred_namespaces.insert(importee.idx, name.clone());
+    let interop = self.ctx.module.interop(importee);
+    let init = self.deferred_namespace_call(&self.modules()[importee.idx], interop.as_ref());
+    let mut stmt = self.ast_factory.make_var_decl(&name, init);
+    *stmt.span_mut() = span;
+    (name, Some(stmt))
+  }
+
+  /// The importee of `binding_name` when it is a deferred namespace binding.
+  fn deferred_namespace_importee(&self, binding_name: &str) -> Option<ModuleIdx> {
+    self
+      .deferred_namespaces
+      .iter()
+      .find_map(|(importee_idx, name)| (name == binding_name).then_some(*importee_idx))
   }
 
   fn mark_import_binding_read(
@@ -906,6 +958,7 @@ impl<'me, 'ast> RollipopAstFinalizer<'me, 'ast> {
             let Some(importee_idx) = rec.resolved_module else {
               return;
             };
+            let is_deferred = rec.meta.contains(ImportRecordMeta::RollipopDeferPhase);
             // An explicit `import './x'` merged into this declaration keeps it eager.
             if rec.meta.contains(ImportRecordMeta::HasSideEffectImport) {
               self.mark_import_target_eager(importee_idx);
@@ -955,7 +1008,22 @@ impl<'me, 'ast> RollipopAstFinalizer<'me, 'ast> {
                   ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(
                     namespace_specifier,
                   ) => {
-                    if self.should_require_importee(importee_idx) {
+                    // `import defer * as ns`: the namespace evaluates the importee on its first
+                    // access. See internal-docs/rollipop-import-defer/implementation.md
+                    if is_deferred
+                      && self.should_require_importee(importee_idx)
+                      && let Some(importee) = self.modules()[importee_idx].as_normal()
+                    {
+                      let (deferred_name, stmt) =
+                        self.create_deferred_namespace_binding(importee, rec_id, import_decl.span);
+                      self.import_bindings.insert(
+                        namespace_specifier.local.symbol_id(),
+                        ImportBinding { binding_name: deferred_name, imported: Specifier::Star },
+                      );
+                      if let Some(stmt) = stmt {
+                        program_body.push(stmt);
+                      }
+                    } else if self.should_require_importee(importee_idx) {
                       needs_importee_binding = true;
                       self.import_bindings.insert(
                         namespace_specifier.local.symbol_id(),
@@ -1351,6 +1419,9 @@ impl<'me, 'ast> RollipopAstFinalizer<'me, 'ast> {
         ObjectPropertyKind::ObjectProperty(property) => {
           property.key.static_name().and_then(|name| name.as_str().map(str::to_owned))
         }
+        ObjectPropertyKind::MethodProperty(property) => {
+          property.key.static_name().and_then(|name| name.as_str().map(str::to_owned))
+        }
         ObjectPropertyKind::SpreadProperty(_) => None,
       })
       .collect::<FxHashSet<_>>();
@@ -1407,6 +1478,11 @@ impl<'me, 'ast> RollipopAstFinalizer<'me, 'ast> {
       }
     });
     let namespace = match importee {
+      // `import.defer()` resolves to the deferred namespace and evaluates nothing.
+      // See internal-docs/rollipop-import-defer/implementation.md
+      Module::Normal(_) if rec.meta.contains(ImportRecordMeta::RollipopDeferPhase) => {
+        self.deferred_namespace_call(importee, interop.as_ref())
+      }
       Module::Normal(_) => self.namespace_expr_for_module(importee, interop.as_ref()),
       Module::External(external) => {
         self.to_esm_expr(self.require_call_for_external(external), interop)
@@ -1596,6 +1672,18 @@ impl<'ast> Traverse<'ast, ()> for RollipopAstFinalizer<'_, 'ast> {
       && let Some(symbol_id) = ctx.scoping().get_reference(reference_id).symbol_id()
       && let Some(import_binding) = self.import_bindings.get(&symbol_id)
     {
+      // `ns.key` of a deferred namespace reads the evaluated namespace directly, without the
+      // `Proxy`. `then` stays on the deferred object, where it is always absent.
+      if let Some(importee_idx) = self.deferred_namespace_importee(&import_binding.binding_name) {
+        if is_named_member_read(ctx) && !is_then_member_read(ctx) {
+          let importee = &self.modules()[importee_idx];
+          let interop = importee.as_normal().and_then(|normal| self.ctx.module.interop(normal));
+          *node = self.namespace_expr_for_module(importee, interop.as_ref());
+        } else {
+          *node = import_binding.to_expression(&self.ast_factory);
+        }
+        return;
+      }
       let needs_namespace = match &import_binding.imported {
         // `ns.key` of a namespace import reads the same value from `module.exports`.
         Specifier::Star => !is_named_member_read(ctx),
@@ -1619,13 +1707,7 @@ impl<'ast> Traverse<'ast, ()> for RollipopAstFinalizer<'_, 'ast> {
       ) && !matches!(import_binding.imported, Specifier::Star)
       {
         expr = Expression::new_seq_in_parens(
-          Expression::new_numeric_literal(
-            SPAN,
-            0.0,
-            None,
-            ast::NumberBase::Decimal,
-            &self.ast_factory,
-          ),
+          Expression::new_numeric_literal(SPAN, 0.0, None, &self.ast_factory),
           expr,
           &self.ast_factory,
         );

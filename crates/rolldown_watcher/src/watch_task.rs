@@ -1,19 +1,15 @@
 use arcstr::ArcStr;
+use async_lock::Mutex as TokioMutex;
 use rolldown::{Bundler, BundlerBuilder, BundlerConfig};
-use rolldown_common::{
-  BundleMode, Log, LogLevel, NormalizedBundlerOptions, ScanMode, WatcherChangeKind,
-};
-use rolldown_error::{
-  BatchedBuildDiagnostic, BuildDiagnostic, BuildResult, Diagnostic, DiagnosticOptions,
-  filter_out_disabled_diagnostics,
-};
+use rolldown_common::{BundleMode, NormalizedBundlerOptions, ScanMode, WatcherChangeKind};
+use rolldown_error::{BatchedBuildDiagnostic, BuildDiagnostic, BuildResult};
 use rolldown_fs_watcher::{FsWatcher, FsWatcherConfig};
 use rolldown_utils::pattern_filter;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use tokio::sync::Mutex as TokioMutex;
+use sugar_path::SugarPath;
 
 use crate::event::{BundleEndEventData, BundleStartEventData, WatchErrorEventData};
 use crate::task_fs_event_handler::TaskFsEventHandler;
@@ -57,9 +53,18 @@ impl WatchTask {
       .build()?;
 
     let options = Arc::clone(bundler.options());
+    let watcher = options.watch.watcher.clone().unwrap_or_default();
     let fs_watcher = FsWatcher::new(
       fs_handler,
       &FsWatcherConfig {
+        use_polling: watcher.use_polling.unwrap_or(fs_watcher_config.use_polling),
+        poll_interval: watcher.poll_interval.unwrap_or(fs_watcher_config.poll_interval),
+        compare_contents_for_polling: watcher
+          .compare_contents_for_polling
+          .unwrap_or(fs_watcher_config.compare_contents_for_polling),
+        use_debounce: watcher.use_debounce.unwrap_or(fs_watcher_config.use_debounce),
+        debounce_delay: watcher.debounce_delay.unwrap_or(fs_watcher_config.debounce_delay),
+        debounce_tick_rate: watcher.debounce_tick_rate.or(fs_watcher_config.debounce_tick_rate),
         ignored: options.watch.exclude.clone(),
         cwd: options.cwd.clone(),
         ..fs_watcher_config.clone()
@@ -158,7 +163,7 @@ impl WatchTask {
       Ok(Some(output)) => {
         // Emit build warnings (e.g. CIRCULAR_DEPENDENCY) via the on_log callback,
         // matching the behavior of the non-watch build path.
-        if let Err(err) = Self::emit_warnings(&self.options, output.warnings).await {
+        if let Err(err) = rolldown::emit_warnings(&output.warnings, &self.options).await {
           return Ok(BuildOutcome::Error(WatchErrorEventData {
             task_index,
             diagnostics: Arc::from(BatchedBuildDiagnostic::from(err).into_vec()),
@@ -168,7 +173,13 @@ impl WatchTask {
         }
         Ok(BuildOutcome::Success(BundleEndEventData {
           task_index,
-          output: self.options.cwd.join(&self.options.out_dir).to_string_lossy().into_owned(),
+          output: self
+            .options
+            .cwd
+            .join(self.options.file.as_deref().unwrap_or(&self.options.out_dir))
+            .absolutize()
+            .to_string_lossy()
+            .into_owned(),
           duration,
           bundle_handle,
         }))
@@ -180,43 +191,6 @@ impl WatchTask {
         bundle_handle,
       })),
     }
-  }
-
-  /// Emit build warnings via the `on_log` callback.
-  /// This mirrors the warning-handling logic in the non-watch build path so that
-  /// diagnostics such as CIRCULAR_DEPENDENCY are surfaced during watch rebuilds.
-  async fn emit_warnings(
-    options: &NormalizedBundlerOptions,
-    warnings: Vec<BuildDiagnostic>,
-  ) -> anyhow::Result<()> {
-    if warnings.is_empty() || options.log_level == Some(LogLevel::Silent) {
-      return Ok(());
-    }
-    let Some(on_log) = options.on_log.as_ref() else {
-      return Ok(());
-    };
-
-    let warnings: Vec<BuildDiagnostic> =
-      filter_out_disabled_diagnostics(warnings, &options.checks).collect();
-    if warnings.is_empty() {
-      return Ok(());
-    }
-
-    // Render all warnings through the batch API so the per-source line index /
-    // ariadne `Source` is built once and shared, rather than rebuilt for every
-    // warning (O(N^2) for many warnings in one large file, see #9748).
-    let diagnostic_options = DiagnosticOptions { cwd: options.cwd.clone() };
-    let diagnostics: Vec<Diagnostic> =
-      warnings.iter().map(|warning| warning.to_diagnostic_with(&diagnostic_options)).collect();
-    let rendered = Diagnostic::render_batch(&diagnostics, true);
-
-    // Dispatch sequentially, awaiting each callback before the next, so a handler
-    // that throws to abort the build stops at the first failure without invoking
-    // later handlers. Mirrors `handle_warnings` in the binding. See #9748.
-    for (warning, rendered) in warnings.into_iter().zip(rendered) {
-      on_log.call(LogLevel::Warn, Log::from_rendered(&warning, rendered)).await?;
-    }
-    Ok(())
   }
 
   /// Start event data for this task
@@ -296,11 +270,14 @@ impl WatchTask {
     }
   }
 
-  /// Close the bundler (calls `closeBundle` plugin hook for the last built bundle, if any).
   #[tracing::instrument(level = "debug", skip_all)]
   pub(crate) async fn close(&self) -> anyhow::Result<()> {
     let mut bundler = self.bundler.lock().await;
-    bundler.close().await.map_err(Into::into)
+    let result = bundler.close().await;
+    if let Some(handle) = &bundler.last_bundle_handle {
+      handle.plugin_driver().clear();
+    }
+    result.map_err(Into::into)
   }
 
   fn is_watched_file(&self, path: &str) -> bool {

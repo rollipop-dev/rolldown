@@ -166,9 +166,9 @@ __rolldown_runtime__.registerFactory("main.js", (function(__rolldown_module_id__
 		var __rolldown_exports__ = __rolldown_runtime__.__exportAll({});
 		__rolldown_runtime__.registerModule(__rolldown_module_id__, { exports: __rolldown_exports__ });
 		__rolldown_runtime__.initModule("dep.js");
-		var import_dep_10 = __rolldown_runtime__.loadExports("dep.js");
+		var import_dep_0 = __rolldown_runtime__.loadExports("dep.js");
 		const hot_main = __rolldown_runtime__.createModuleHotContext(__rolldown_module_id__);
-		globalThis.__rollipop_hmr_message = import_dep_10.message;
+		globalThis.__rollipop_hmr_message = import_dep_0.message;
 	} finally {}
 }));
 
